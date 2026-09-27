@@ -1,0 +1,8 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "demo.jpeg",
+    "qwen3_8_27b_fp8.txt",
+    "qwen3_8_27b_llama.txt",
+    "qwen3_vl_8b_fp16_long.txt",
+])

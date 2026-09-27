@@ -1,0 +1,80 @@
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "inference_eval",
+    hdrs = ["inference_eval.h"],
+    copts = ["-std=c++20"],
+    deps = [
+        "//Omni-Runtime/inference/common/inference_define:inference_define",
+        "//Omni-Runtime/utils:utils",
+    ],
+)
+
+cc_test(
+    name = "qwen3.8_27B_fp8_inference_test",
+    srcs = ["qwen3.8_27B_fp8_inference_test.cc"],
+    copts = ["-std=c++20"],
+    deps = [
+        ":inference_eval",
+        "@qwen_fp8_blas//:cublas",
+        "//Omni-Runtime/inference:engine",
+        "//Omni-Runtime/models/qwen3_5:qwen3_5",
+        "@googletest//:gtest_main",
+    ],
+    data = [
+        "//Omni-Runtime/inference/conf:qwen3_8_27B_fp8.conf",
+        "//Omni-Runtime/models/qwen3_5:graphs",
+        "//Omni-Runtime/kernels:kernel_sources",
+        "//model/qwen3_8_fp8:models",
+        "//model/qwen3.8-27B-DSpine-b16:models",
+        "//test/inference:demo.jpeg",
+        "//test/inference:qwen3_8_27b_fp8.txt",
+    ],
+    tags = ["exclusive", "model_inference"],
+    timeout = "long",
+)
+
+cc_test(
+    name = "qwen3.8_27B_nvfp4_inference_test",
+    srcs = ["qwen3.8_27B_nvfp4_inference_test.cc"],
+    copts = ["-std=c++20"],
+    deps = [
+        ":inference_eval",
+        "//Omni-Runtime/inference:engine",
+        "//Omni-Runtime/models/qwen3_5:qwen3_5",
+        "@googletest//:gtest_main",
+    ],
+    data = [
+        "//Omni-Runtime/inference/conf:qwen3_8_27B_nvfp4.conf",
+        "//Omni-Runtime/models/qwen3_5:graphs",
+        "//Omni-Runtime/kernels:kernel_sources",
+        "//model/qwen3_8_nvfp4:models",
+        "//model/qwen3.8-27B-DSpine-b16:models",
+        "//test/inference:demo.jpeg",
+        "//test/inference:qwen3_8_27b_llama.txt",
+    ],
+    tags = ["exclusive", "model_inference"],
+    timeout = "long",
+)
+
+cc_test(
+    name = "qwen3_vl_inference_test",
+    srcs = ["qwen3_vl_inference_test.cc"],
+    copts = ["-std=c++20"],
+    deps = [
+        ":inference_eval",
+        "//Omni-Runtime/inference:engine",
+        "//Omni-Runtime/models/qwen3_vl:qwen3_vl",
+        "@googletest//:gtest_main",
+    ],
+    data = [
+        "//Omni-Runtime/inference/conf:qwen3_vl_8B_f16.conf",
+        "//Omni-Runtime/models/qwen3_vl:graphs",
+        "//Omni-Runtime/kernels:kernel_sources",
+        "//model/qwen3_vl:models",
+        "//test/inference:demo.jpeg",
+        "//test/inference:qwen3_vl_8b_fp16_long.txt",
+    ],
+    tags = ["exclusive", "model_inference"],
+    timeout = "long",
+)
