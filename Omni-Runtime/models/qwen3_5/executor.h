@@ -1,0 +1,93 @@
+#pragma once
+
+#include <array>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "Omni-Runtime/backend/backend.h"
+#include "Omni-Runtime/memory/buffer.h"
+#include "Omni-Runtime/inference/executor/model_executor.h"
+#include "Omni-Runtime/inference/inference_graph/operator_graph.h"
+#include "Omni-Runtime/models/components/qwen_multimodal/processor_define.h"
+#include "Omni-Runtime/models/qwen3_5/dspine_drafter.h"
+
+namespace omni_runtime {
+namespace inference {
+namespace qwen3_5 {
+
+class Qwen35Model;
+
+class Qwen35Executor final : public ModelExecutor {
+public:
+  explicit Qwen35Executor(const Qwen35Model &model);
+  bool Init() override;
+  bool Execute(const ModelRequest &request, ModelResult *const result) override;
+
+private:
+  static constexpr int32_t kPrefillBatchTokens = 512;
+  static constexpr int32_t kMaxVerifyTokens = 8;
+
+  struct LayerState final {
+    memory::BufferPtr key;
+    memory::BufferPtr value;
+    memory::BufferPtr convolution;
+    memory::BufferPtr recurrent;
+    memory::BufferPtr backup_convolution;
+    memory::BufferPtr backup_recurrent;
+    memory::BufferPtr verify_qkv;
+    memory::BufferPtr verify_alpha;
+    memory::BufferPtr verify_beta;
+  };
+
+  struct RequestState final {
+    std::vector<LayerState> layers;
+    int32_t used_token_count = 0;
+    int32_t next_rope_position = 0;
+    int32_t last_verify_count = 0;
+  };
+
+  struct ExecutionContext final {
+    std::shared_ptr<backend::Backend> backend;
+    std::unique_ptr<backend::EventTimer> timer;
+    std::unordered_map<std::string, memory::BufferPtr> buffers;
+    size_t gpu_memory_bytes = 0U;
+    std::unique_ptr<backend::ExecutionPlan> decode_plan;
+    std::array<std::unique_ptr<backend::ExecutionPlan>, kMaxVerifyTokens + 1> verify_plans;
+    std::unique_ptr<DSpineDrafter> dspine;
+  };
+
+  bool RunDecodeStep(int32_t *const token, double *const elapsed_ms);
+  bool RunVerifyStep(const std::vector<int32_t> &input_tokens,
+                     std::vector<int32_t> *const predictions, double *const elapsed_ms);
+  bool CommitVerifyStep(const int32_t accepted_step_count, const int32_t next_token);
+  bool PrepareVerifyPlan(const int32_t token_count);
+  bool BackupRecurrentStates();
+  bool ReplayRecurrentStates(const int32_t step_count);
+  bool Allocate(const std::string &name, const size_t bytes);
+  bool AllocateStorage();
+  bool ResetState();
+  bool EncodeImage(const GenerationRequest &request, qwen3::Prompt *const prompt,
+                   GenerationResult *const result);
+  bool Prefill(const qwen3::Prompt &prompt, int32_t *const next_token,
+               GenerationResult *const result);
+  bool MakeLanguageNodes(const int32_t tokens, const int32_t start, const bool is_decode,
+                         const bool is_verify, std::vector<backend::ComputeNode> *const embedding,
+                         std::vector<backend::ComputeNode> *const nodes);
+  bool PrepareDecode();
+  bool BindLayer(const int32_t layer, const bool is_verify,
+                 OperatorGraphBindings *const bindings) const;
+  OperatorGraphBindings Bindings() const;
+  backend::DeviceView View(const std::string &name) const;
+  backend::ScalarType ComputeType() const;
+
+  const Qwen35Model &model_;
+  OperatorGraphConfig graph_config_;
+  RequestState state_;
+  ExecutionContext context_;
+};
+
+} // namespace qwen3_5
+} // namespace inference
+} // namespace omni_runtime
