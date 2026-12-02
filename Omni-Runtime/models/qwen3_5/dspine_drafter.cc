@@ -287,6 +287,48 @@ bool DSpineDrafter::Reset() {
   return true;
 }
 
+bool DSpineDrafter::SaveState(StateSnapshot *const snapshot) const {
+  OMNI_RETURN_VAL_IF(snapshot == nullptr || backend_ == nullptr, false);
+  snapshot->ring_position = ring_position_host_;
+  const size_t layer_count = rings_.size();
+  snapshot->key_caches.resize(layer_count);
+  snapshot->value_caches.resize(layer_count);
+  size_t ignored_bytes = 0U;
+  for (size_t layer = 0U; layer < layer_count; ++layer) {
+    const LayerRing &ring = rings_[layer];
+    if (snapshot->key_caches[layer] == nullptr) {
+      OMNI_RETURN_VAL_IF(
+          !memory::AllocateDeviceBuffer(backend_, ring.key_cache->size_bytes(), &ignored_bytes,
+                                        &snapshot->key_caches[layer]) ||
+              !memory::AllocateDeviceBuffer(backend_, ring.value_cache->size_bytes(),
+                                            &ignored_bytes, &snapshot->value_caches[layer]),
+          false);
+    }
+    OMNI_RETURN_VAL_IF(!snapshot->key_caches[layer]->CopyFromBuffer(*ring.key_cache) ||
+                           !snapshot->value_caches[layer]->CopyFromBuffer(*ring.value_cache),
+                       false);
+  }
+  return true;
+}
+
+bool DSpineDrafter::RestoreState(const StateSnapshot &snapshot) {
+  OMNI_RETURN_VAL_IF(snapshot.key_caches.size() != rings_.size() ||
+                         snapshot.value_caches.size() != rings_.size(),
+                     SetError("invalid DSpine state snapshot"));
+  ring_position_host_ = snapshot.ring_position;
+  OMNI_RETURN_VAL_IF(!buffers_.at("ring_position")
+                          ->CopyFromHost(&ring_position_host_, sizeof(ring_position_host_)),
+                     SetError("failed to restore DSpine ring position"));
+  for (size_t layer = 0U; layer < rings_.size(); ++layer) {
+    OMNI_RETURN_VAL_IF(snapshot.key_caches[layer] == nullptr ||
+                           snapshot.value_caches[layer] == nullptr ||
+                           !rings_[layer].key_cache->CopyFromBuffer(*snapshot.key_caches[layer]) ||
+                           !rings_[layer].value_cache->CopyFromBuffer(*snapshot.value_caches[layer]),
+                       SetError("failed to restore DSpine ring caches"));
+  }
+  return true;
+}
+
 bool DSpineDrafter::AppendContext(const backend::DeviceView &tapped_hidden,
                                   const int32_t token_count) {
   OMNI_RETURN_VAL_IF(token_count < 0, SetError("invalid DSpine context token count"));

@@ -41,11 +41,23 @@ bool Qwen3VLExecutor::Execute(const ModelRequest &request, ModelResult *const re
   ClearError();
   OMNI_RETURN_VAL_IF(context_ == nullptr || context_->decode_plan == nullptr,
                      SetError("Qwen3-VL executor is not initialized"));
-  OMNI_RETURN_VAL_IF(!ResetState(), SetError("failed to reset generation"));
+  if (!generation->enable_prefix_cache) {
+    OMNI_RETURN_VAL_IF(!ResetState(), SetError("failed to reset generation"));
+  }
   GenerationContext context;
+  context.enable_prefix_cache = generation->enable_prefix_cache;
+  context.image_path = generation->image_path;
   OMNI_RETURN_VAL_IF(
-      !RunVision(*generation, &context, output) || !PreparePrompt(*generation, &context) ||
-          !RunPrefill(&context, output) || !RunDecode(*generation, context.next_token_id, output),
+      !RunVision(*generation, &context, output) || !PreparePrompt(*generation, &context),
+      SetError(error_message().empty() ? graph_config_.error_message() : error_message()));
+  GenerationRequest effective_request = *generation;
+  if (effective_request.auto_clamp_max_new_tokens) {
+    const int32_t remaining = state_.cache_capacity - static_cast<int32_t>(context.tokens.size());
+    OMNI_RETURN_VAL_IF(remaining <= 0, SetError("prompt exceeds context capacity"));
+    effective_request.max_new_tokens = std::min(effective_request.max_new_tokens, remaining);
+  }
+  OMNI_RETURN_VAL_IF(
+      !RunPrefill(&context, output) || !RunDecode(effective_request, context.next_token_id, output),
       SetError(error_message().empty() ? graph_config_.error_message() : error_message()));
   return true;
 }
@@ -73,8 +85,27 @@ bool Qwen3VLExecutor::PreparePrompt(const GenerationRequest &request,
 bool Qwen3VLExecutor::RunPrefill(GenerationContext *const context, GenerationResult *const result) {
   OMNI_RETURN_VAL_IF(context == nullptr || result == nullptr, SetError("prefill outputs are null"));
   const int32_t count = static_cast<int32_t>(context->tokens.size());
+  int32_t prefix_match = 0;
+  if (context->enable_prefix_cache && !state_.cached_tokens.empty()) {
+    const int32_t max_match = std::min(static_cast<int32_t>(state_.cached_tokens.size()),
+                                       std::min(state_.used_token_count, count - 1));
+    while (prefix_match < max_match &&
+           state_.cached_tokens[static_cast<size_t>(prefix_match)] ==
+               context->tokens[static_cast<size_t>(prefix_match)]) {
+      ++prefix_match;
+    }
+    if (context->image_offset >= 0 && prefix_match > context->image_offset) {
+      if (context->image_path != state_.cached_image_path ||
+          prefix_match < context->image_offset + context->image_tokens) {
+        prefix_match = context->image_offset;
+      }
+    }
+  }
+  state_.used_token_count = prefix_match;
+  context->prefill_prefix_offset = prefix_match;
+  const int32_t delta = count - prefix_match;
   OperatorGraphBindings bindings;
-  OMNI_RETURN_VAL_IF(!BuildLanguageBindings(count, false, false, *context, &bindings),
+  OMNI_RETURN_VAL_IF(!BuildLanguageBindings(delta, false, false, *context, &bindings),
                      SetError("failed to bind Qwen3-VL prefill graph"));
   const OperatorIterationBinder bind_layer =
       [this, context](const std::string &variable, const int32_t layer,
@@ -93,16 +124,20 @@ bool Qwen3VLExecutor::RunPrefill(GenerationContext *const context, GenerationRes
   OMNI_RETURN_VAL_IF(!context_->language_graph.Prepare("qwen3_vl/language", model_.data().backend,
                                                        RuntimeScalarType(), language),
                      SetError(context_->language_graph.error_message()));
+  std::vector<int32_t> delta_positions(static_cast<size_t>(delta) * 3U);
+  for (int32_t axis = 0; axis < 3; ++axis) {
+    std::copy_n(context->positions.begin() + static_cast<size_t>(axis) * count + prefix_match,
+                delta, delta_positions.begin() + static_cast<size_t>(axis) * delta);
+  }
   const auto &workspace = context_->language_workspaces;
   OMNI_RETURN_VAL_IF(
       !context_->compute_timer.Start() ||
-          !workspace.tokens->CopyFromHost(context->tokens.data(),
-                                          context->tokens.size() * sizeof(int32_t)) ||
-          !workspace.positions->CopyFromHost(context->positions.data(),
-                                             context->positions.size() * sizeof(int32_t)) ||
+          !workspace.tokens->CopyFromHost(context->tokens.data() + prefix_match,
+                                          static_cast<size_t>(delta) * sizeof(int32_t)) ||
+          !workspace.positions->CopyDataFromVector(delta_positions) ||
           !context_->embedding_graph.Run(),
       SetError("Qwen3-VL embedding graph failed: " + context_->embedding_graph.error_message()));
-  if (context->vision_features.embedding != nullptr) {
+  if (context->vision_features.embedding != nullptr && prefix_match <= context->image_offset) {
     const size_t row_bytes =
         static_cast<size_t>(model_.data().model_config.hidden_size) * RuntimeElementSize();
     const size_t embedding_bytes =
@@ -110,7 +145,8 @@ bool Qwen3VLExecutor::RunPrefill(GenerationContext *const context, GenerationRes
     const memory::BufferPtr source = memory::Buffer::CreateDeviceBufferView(
         context->vision_features.embedding, 0U, embedding_bytes);
     const memory::BufferPtr destination = memory::Buffer::CreateDeviceBufferView(
-        workspace.hidden, static_cast<size_t>(context->image_offset) * row_bytes, embedding_bytes);
+        workspace.hidden, static_cast<size_t>(context->image_offset - prefix_match) * row_bytes,
+        embedding_bytes);
     OMNI_RETURN_VAL_IF(source == nullptr || destination == nullptr ||
                            !destination->CopyFromBuffer(*source),
                        SetError("failed to inject Qwen3-VL vision embedding"));
@@ -120,6 +156,8 @@ bool Qwen3VLExecutor::RunPrefill(GenerationContext *const context, GenerationRes
           !workspace.sample->CopyToHost(sizeof(context->next_token_id), &context->next_token_id),
       SetError("Qwen3-VL language graph failed: " + context_->language_graph.error_message()));
   state_.used_token_count = count;
+  state_.cached_tokens = context->tokens;
+  state_.pending_token_id = context->next_token_id;
   state_.next_rope_position =
       *std::max_element(context->positions.begin(), context->positions.end()) + 1;
   const int32_t positions[] = {state_.next_rope_position, state_.next_rope_position,
@@ -130,7 +168,8 @@ bool Qwen3VLExecutor::RunPrefill(GenerationContext *const context, GenerationRes
                      SetError("failed to initialize Qwen3-VL resident decode positions"));
   result->backend_name = std::string("native_") +
                          backend::BackendName(model_.data().backend->kind()) + "(omni-runtime)";
-  result->prefill_token_count = count;
+  result->prefill_token_count = delta;
+  result->cached_prefix_token_count = prefix_match;
   result->vision_token_count = context->vision_features.token_count;
   result->prompt_token_ids = context->tokens;
   result->prefill_time_ms = context_->step_time_ms;
@@ -174,6 +213,10 @@ bool Qwen3VLExecutor::RunDecodeStep(int32_t *const token, double *const elapsed_
                          !context_->decode_plan->Run(sizeof(*token), token, elapsed_ms),
                      SetError("Qwen3-VL decode operator graph failed"));
   context_->step_time_ms = *elapsed_ms;
+  if (state_.pending_token_id >= 0) {
+    state_.cached_tokens.push_back(state_.pending_token_id);
+  }
+  state_.pending_token_id = *token;
   ++state_.used_token_count;
   ++state_.next_rope_position;
   return true;
@@ -230,6 +273,7 @@ bool Qwen3VLExecutor::RunVerifyStep(const std::vector<int32_t> &input_tokens,
                          !workspace.positions->CopyDataFromVector(positions),
                      SetError("failed to upload Qwen3-VL verify inputs"));
   predictions->resize(static_cast<size_t>(count));
+  state_.pending_verify_tokens = input_tokens;
   auto &plan = context_->verify_plans[static_cast<size_t>(count)];
   OMNI_RETURN_VAL_IF(
       !plan->Run(static_cast<size_t>(count) * sizeof(int32_t), predictions->data(), elapsed_ms),
@@ -242,6 +286,12 @@ bool Qwen3VLExecutor::CommitVerifyStep(const int32_t accepted_step_count,
                                        const int32_t next_token) {
   OMNI_RETURN_VAL_IF(context_ == nullptr || accepted_step_count <= 0,
                      SetError("invalid Qwen3-VL commit step"));
+  for (int32_t index = 0; index < accepted_step_count &&
+                          index < static_cast<int32_t>(state_.pending_verify_tokens.size());
+       ++index) {
+    state_.cached_tokens.push_back(state_.pending_verify_tokens[static_cast<size_t>(index)]);
+  }
+  state_.pending_token_id = next_token;
   state_.used_token_count += accepted_step_count;
   state_.next_rope_position += accepted_step_count;
   const int32_t positions[] = {state_.next_rope_position, state_.next_rope_position,
@@ -282,6 +332,15 @@ bool Qwen3VLExecutor::RunVision(const GenerationRequest &request, GenerationCont
                                 GenerationResult *const result) {
   OMNI_RETURN_VAL_IF(context == nullptr || result == nullptr, SetError("vision outputs are null"));
   if (request.image_path.empty()) {
+    return true;
+  }
+  if (request.enable_prefix_cache && request.image_path == state_.cached_image_path &&
+      state_.cached_vision_features.embedding != nullptr) {
+    context->vision_features = state_.cached_vision_features;
+    result->vision_time_ms = 0.0;
+    result->is_vision_cache_hit = true;
+    result->input_image_size = context->vision_features.input_image_size;
+    result->resized_image_size = context->vision_features.resized_image_size;
     return true;
   }
   std::vector<uint8_t> pixels;
@@ -362,6 +421,8 @@ bool Qwen3VLExecutor::RunVision(const GenerationRequest &request, GenerationCont
   features.input_image_size = {.width_pixels = width_pixels, .height_pixels = height_pixels};
   features.resized_image_size = {.width_pixels = grid.width_patches * config.patch_size,
                                  .height_pixels = grid.height_patches * config.patch_size};
+  state_.cached_image_path = request.image_path;
+  state_.cached_vision_features = features;
   result->vision_time_ms = context_->step_time_ms;
   result->input_image_size = features.input_image_size;
   result->resized_image_size = features.resized_image_size;

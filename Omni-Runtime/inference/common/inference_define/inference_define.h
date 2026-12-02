@@ -26,11 +26,21 @@ enum class ModelWeightType : uint8_t {
   kInt8 = 4,
 };
 
+struct ChatMessage final {
+  std::string role;
+  std::string content;
+  bool has_image = false;
+};
+
 struct GenerationRequest final {
   std::string prompt;
+  std::vector<ChatMessage> messages;
   std::string image_path;
   int32_t max_new_tokens = 0;
   bool is_speculative_enabled = true;
+  bool enable_prefix_cache = true;
+  bool auto_clamp_max_new_tokens = false;
+  std::vector<std::string> stop_sequences;
   TextStreamCallback stream_callback;
 };
 
@@ -47,6 +57,7 @@ struct GenerationResult final {
   ImageSize input_image_size;
   ImageSize resized_image_size;
   int32_t prefill_token_count = 0;
+  int32_t cached_prefix_token_count = 0;
   int32_t vision_token_count = 0;
   int32_t decode_token_count = 0;
   int32_t speculative_draft_count = 0;
@@ -57,6 +68,8 @@ struct GenerationResult final {
   double decode_time_ms = 0.0;
   double draft_time_ms = 0.0;
   size_t gpu_memory_bytes = 0U;
+  bool is_vision_cache_hit = false;
+  bool is_truncated_by_length = false;
   bool is_cancelled = false;
 
   double prefill_tokens_per_second() const {

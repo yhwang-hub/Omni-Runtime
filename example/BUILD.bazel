@@ -78,3 +78,27 @@ cc_test(
     tags = ["exclusive", "model_inference"],
     timeout = "long",
 )
+
+cc_test(
+    name = "multi_turn_inference_test",
+    srcs = ["multi_turn_inference_test.cc"],
+    copts = ["-std=c++20"],
+    deps = [
+        ":inference_eval",
+        "//Omni-Runtime/inference:engine",
+        "@googletest//:gtest_main",
+    ],
+    data = [
+        "//Omni-Runtime/inference/conf:qwen3_vl_8B_f16.conf",
+        "//Omni-Runtime/inference/conf:qwen3_8_27B_nvfp4.conf",
+        "//Omni-Runtime/models/qwen3_vl:graphs",
+        "//Omni-Runtime/models/qwen3_5:graphs",
+        "//Omni-Runtime/kernels:kernel_sources",
+        "//model/qwen3_vl:models",
+        "//model/qwen3_8_nvfp4:models",
+        "//model/qwen3.8-27B-DSpine-b16:models",
+        "//test/inference:demo.jpeg",
+    ],
+    tags = ["exclusive", "model_inference"],
+    timeout = "long",
+)

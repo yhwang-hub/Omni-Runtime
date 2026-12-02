@@ -11,10 +11,20 @@ namespace inference {
 
 namespace {
 
+bool HasStopSequence(const std::string &text, const std::vector<std::string> &stop_sequences) {
+  for (const std::string &stop : stop_sequences) {
+    if (!stop.empty() && text.size() >= stop.size() &&
+        text.compare(text.size() - stop.size(), stop.size(), stop) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool EmitToken(const int32_t token, const int32_t vocabulary_size,
                const int32_t end_of_sequence_id, const int32_t end_of_text_id,
-               const Tokenizer &tokenizer, TextStream *const stream,
-               GenerationResult *const result, bool *const should_stop,
+               const std::vector<std::string> &stop_sequences, const Tokenizer &tokenizer,
+               TextStream *const stream, GenerationResult *const result, bool *const should_stop,
                std::string *const error_message) {
   OMNI_RETURN_VAL_IF(stream == nullptr || result == nullptr || should_stop == nullptr ||
                          error_message == nullptr,
@@ -30,7 +40,7 @@ bool EmitToken(const int32_t token, const int32_t vocabulary_size,
   OMNI_RETURN_VAL_IF(!tokenizer.Decode({token}, &bytes),
                      (*error_message = tokenizer.error_message(), false));
   OMNI_RETURN_VAL_IF(!stream->Append(bytes), (*error_message = stream->error_message(), false));
-  *should_stop = stream->is_cancelled();
+  *should_stop = stream->is_cancelled() || HasStopSequence(stream->text(), stop_sequences);
   return true;
 }
 
@@ -49,12 +59,18 @@ bool AutoregressiveRunner::Run(const GenerationRequest &request, const int32_t f
   error_message->clear();
   TextStream stream(request.stream_callback);
   int32_t token = first_token;
+  bool has_natural_stop = false;
   for (int32_t index = 0; index < request.max_new_tokens; ++index) {
     bool should_stop = false;
     OMNI_RETURN_VAL_IF(!EmitToken(token, vocabulary_size, end_of_sequence_id, end_of_text_id,
-                                  tokenizer, &stream, result, &should_stop, error_message),
+                                  request.stop_sequences, tokenizer, &stream, result, &should_stop,
+                                  error_message),
                        false);
-    if (should_stop || index + 1 == request.max_new_tokens) {
+    if (should_stop) {
+      has_natural_stop = true;
+      break;
+    }
+    if (index + 1 == request.max_new_tokens) {
       break;
     }
     double elapsed_ms = 0.0;
@@ -67,6 +83,9 @@ bool AutoregressiveRunner::Run(const GenerationRequest &request, const int32_t f
   OMNI_RETURN_VAL_IF(!stream.Finish(), (*error_message = stream.error_message(), false));
   result->text = stream.text();
   result->is_cancelled = stream.is_cancelled();
+  result->is_truncated_by_length =
+      !has_natural_stop && !result->is_cancelled &&
+      static_cast<int32_t>(result->generated_token_ids.size()) >= request.max_new_tokens;
   return true;
 }
 
@@ -110,16 +129,21 @@ bool AutoregressiveRunner::RunSpeculativeWithDrafter(
   std::vector<int32_t> verify_inputs;
   std::vector<int32_t> predictions;
   int32_t current_token = first_token;
+  bool has_natural_stop = false;
   while (static_cast<int32_t>(result->generated_token_ids.size()) < request.max_new_tokens) {
     bool should_stop = false;
     OMNI_RETURN_VAL_IF(!EmitToken(current_token, vocabulary_size, end_of_sequence_id,
-                                  end_of_text_id, tokenizer, &stream, result, &should_stop,
-                                  error_message),
+                                  end_of_text_id, request.stop_sequences, tokenizer, &stream,
+                                  result, &should_stop, error_message),
                        false);
     OMNI_RETURN_VAL_IF(!drafter.AppendToken(current_token),
                        (*error_message = "failed to append token to speculative index", false));
     const int32_t produced = static_cast<int32_t>(result->generated_token_ids.size());
-    if (should_stop || produced >= request.max_new_tokens) {
+    if (should_stop) {
+      has_natural_stop = true;
+      break;
+    }
+    if (produced >= request.max_new_tokens) {
       break;
     }
     const int32_t remaining = request.max_new_tokens - produced;
@@ -191,14 +215,18 @@ bool AutoregressiveRunner::RunSpeculativeWithDrafter(
       const int32_t accepted_token = drafts[static_cast<size_t>(index)];
       bool stop_here = false;
       OMNI_RETURN_VAL_IF(!EmitToken(accepted_token, vocabulary_size, end_of_sequence_id,
-                                    end_of_text_id, tokenizer, &stream, result, &stop_here,
-                                    error_message),
+                                    end_of_text_id, request.stop_sequences, tokenizer, &stream,
+                                    result, &stop_here, error_message),
                          false);
       OMNI_RETURN_VAL_IF(!drafter.AppendToken(accepted_token),
                          (*error_message = "failed to append accepted token", false));
       ++result->decode_token_count;
-      if (stop_here ||
-          static_cast<int32_t>(result->generated_token_ids.size()) >= request.max_new_tokens) {
+      if (stop_here) {
+        has_natural_stop = true;
+        has_stopped_early = true;
+        break;
+      }
+      if (static_cast<int32_t>(result->generated_token_ids.size()) >= request.max_new_tokens) {
         has_stopped_early = true;
         break;
       }
@@ -212,6 +240,9 @@ bool AutoregressiveRunner::RunSpeculativeWithDrafter(
   OMNI_RETURN_VAL_IF(!stream.Finish(), (*error_message = stream.error_message(), false));
   result->text = stream.text();
   result->is_cancelled = stream.is_cancelled();
+  result->is_truncated_by_length =
+      !has_natural_stop && !result->is_cancelled &&
+      static_cast<int32_t>(result->generated_token_ids.size()) >= request.max_new_tokens;
   return true;
 }
 

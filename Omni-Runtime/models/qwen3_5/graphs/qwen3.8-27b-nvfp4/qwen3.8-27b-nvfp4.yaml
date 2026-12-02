@@ -77,7 +77,6 @@ vision:
         value: vision_value
       - op: Attention
         is_fp16_attention: true
-        is_fp16_accumulation: true
         is_fp16_key_value: true
         query: vision_query
         key_cache: vision_key

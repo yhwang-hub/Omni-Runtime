@@ -59,7 +59,8 @@ bool InferenceEngine::ValidateRequest(const ModelRequest &request) {
   if (const auto *const generation = std::get_if<GenerationRequest>(&request)) {
     OMNI_RETURN_VAL_IF(model_->descriptor().task != ModelTask::kTextGeneration,
                        SetError("model does not support text generation"));
-    OMNI_RETURN_VAL_IF(generation->prompt.empty(), SetError("generation prompt is empty"));
+    OMNI_RETURN_VAL_IF(generation->prompt.empty() && generation->messages.empty(),
+                       SetError("generation prompt is empty"));
     OMNI_RETURN_VAL_IF(generation->max_new_tokens <= 0,
                        SetError("generation max_new_tokens is invalid"));
     OMNI_RETURN_VAL_IF(!generation->image_path.empty() && !model_->descriptor().supports_images,
