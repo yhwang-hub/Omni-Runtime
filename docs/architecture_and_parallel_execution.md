@@ -3,7 +3,9 @@
 > **最新架构演进**：当前三大模型（`Qwen3-VL-8B-FP16`、`Qwen3.8-27B-NVFP4`、`Qwen3.8-27B-FP8`）已完成
 > FP8/NVFP4/GDN 高速解码算子重写、Multi-M CUDA Graph Bucket、无损投机解码（`PromptLookupDrafter` +
 > `AutoregressiveRunner::RunSpeculative` + GDN 零权重读取状态回滚）以及端到端多维质量评估体系重构，
-> 完整设计与原理解析见 [Decode 性能优化、投机解码与评估体系重构技术文档](decode_optimization_and_speculative_decoding.md)。
+> 完整设计与原理解析见 [Decode 性能优化、投机解码与评估体系重构技术文档](decode_optimization_and_speculative_decoding.md)；
+多轮对话 Hybrid Prefix Cache 与常驻聊天应用（`//app:omni_chat_daemon` + OpenAI HTTP/SSE Server + Web/CLI）见
+[多轮对话状态复用与聊天应用技术文档](multi_turn_and_chat_app.md)。
 
 ## 当前架构：组合式模型执行
 

@@ -36,7 +36,6 @@ tmp/*
 
 /perc_engine/*
 model/*/*
-!model/qwen3_8_fp8/BUILD.bazel
 
 # xmake
 /.xmake

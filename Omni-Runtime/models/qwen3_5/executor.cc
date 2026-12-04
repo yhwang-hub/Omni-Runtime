@@ -29,10 +29,15 @@ bool Qwen35Executor::Init() {
   for (auto &plan : context_.verify_plans) {
     plan.reset();
   }
+  context_.vision_plan.reset();
+  context_.vision_plan_key = VisionPlanKey{};
   context_.dspine.reset();
   context_.timer.reset();
   context_.buffers.clear();
   state_.layers.clear();
+  state_.checkpoints.clear();
+  state_.cached_image_path.clear();
+  state_.cached_image_tokens = 0;
   context_.backend = model_.backend();
   context_.gpu_memory_bytes = model_.gpu_memory_bytes();
   context_.timer = std::make_unique<backend::EventTimer>();
@@ -62,9 +67,12 @@ bool Qwen35Executor::Execute(const ModelRequest &request, ModelResult *const res
   ClearError();
   OMNI_RETURN_VAL_IF(context_.decode_plan == nullptr || model_.processor().tokenizer() == nullptr,
                      SetError("Qwen3.5 model is not initialized"));
-  OMNI_RETURN_VAL_IF(generation->max_new_tokens >= model_.config().max_context_tokens(),
+  OMNI_RETURN_VAL_IF(!generation->auto_clamp_max_new_tokens &&
+                         generation->max_new_tokens >= model_.config().max_context_tokens(),
                      SetError("invalid prompt or maximum generated token count"));
-  OMNI_RETURN_VAL_IF(!ResetState(), false);
+  if (!generation->enable_prefix_cache) {
+    OMNI_RETURN_VAL_IF(!ResetState(), false);
+  }
   qwen3::Prompt prompt;
   int32_t first_token = -1;
   OMNI_RETURN_VAL_IF(
@@ -76,8 +84,15 @@ bool Qwen35Executor::Execute(const ModelRequest &request, ModelResult *const res
                                                  model_.config().max_context_tokens(), &prompt,
                                                  &processor_error),
                      SetError(processor_error));
+  GenerationRequest effective_request = *generation;
+  if (effective_request.auto_clamp_max_new_tokens) {
+    const int32_t remaining =
+        model_.config().max_context_tokens() - static_cast<int32_t>(prompt.tokens.size());
+    OMNI_RETURN_VAL_IF(remaining <= 0, SetError("prompt exceeds context capacity"));
+    effective_request.max_new_tokens = std::min(effective_request.max_new_tokens, remaining);
+  }
   OMNI_RETURN_VAL_IF(
-      !Prefill(prompt, &first_token, output),
+      !Prefill(effective_request, prompt, &first_token, output),
       SetError(error_message().empty() ? graph_config_.error_message() : error_message()));
   const AutoregressiveRunner::DecodeStep decode_step = [this](int32_t *const token,
                                                               double *const elapsed_ms) {
@@ -105,7 +120,7 @@ bool Qwen35Executor::Execute(const ModelRequest &request, ModelResult *const res
   std::string runner_error;
   OMNI_RETURN_VAL_IF(
       !AutoregressiveRunner::RunSpeculativeWithDrafter(
-          *generation, first_token, model_.model_config().vocabulary_size,
+          effective_request, first_token, model_.model_config().vocabulary_size,
           model_.model_config().end_of_sequence_id, model_.model_config().end_of_text_id,
           *model_.processor().tokenizer(), decode_step, draft_step, verify_step, commit_step,
           output, &runner_error),
@@ -121,6 +136,10 @@ bool Qwen35Executor::RunDecodeStep(int32_t *const token, double *const elapsed_m
     OMNI_RETURN_VAL_IF(!context_.dspine->AppendContext(View("tapped_hidden"), 1),
                        SetError(context_.dspine->error_message()));
   }
+  if (state_.pending_token_id >= 0) {
+    state_.cached_tokens.push_back(state_.pending_token_id);
+  }
+  state_.pending_token_id = *token;
   ++state_.used_token_count;
   ++state_.next_rope_position;
   return true;
@@ -229,6 +248,7 @@ bool Qwen35Executor::RunVerifyStep(const std::vector<int32_t> &input_tokens,
           !context_.buffers.at("positions")->CopyDataFromVector(positions),
       SetError("failed to upload verify inputs"));
   predictions->resize(static_cast<size_t>(count));
+  state_.pending_verify_tokens = input_tokens;
   auto &plan = context_.verify_plans[static_cast<size_t>(count)];
   OMNI_RETURN_VAL_IF(
       !plan->Run(static_cast<size_t>(count) * sizeof(int32_t), predictions->data(), elapsed_ms),
@@ -246,6 +266,12 @@ bool Qwen35Executor::CommitVerifyStep(const int32_t accepted_step_count, const i
     OMNI_RETURN_VAL_IF(!context_.dspine->AppendContext(View("tapped_hidden"), accepted_step_count),
                        SetError(context_.dspine->error_message()));
   }
+  for (int32_t index = 0; index < accepted_step_count &&
+                          index < static_cast<int32_t>(state_.pending_verify_tokens.size());
+       ++index) {
+    state_.cached_tokens.push_back(state_.pending_verify_tokens[static_cast<size_t>(index)]);
+  }
+  state_.pending_token_id = next_token;
   state_.used_token_count += accepted_step_count;
   state_.next_rope_position += accepted_step_count;
   const int32_t positions[] = {state_.next_rope_position, state_.next_rope_position,
@@ -270,13 +296,113 @@ bool Qwen35Executor::PrepareDecode() {
   return true;
 }
 
-bool Qwen35Executor::Prefill(const qwen3::Prompt &prompt, int32_t *const next_token,
-                             GenerationResult *const result) {
+bool Qwen35Executor::SavePrefixCheckpoint(const std::vector<int32_t> &tokens,
+                                          const std::string &image_path,
+                                          const int32_t next_rope_position) {
+  for (const PrefixCheckpoint &existing : state_.checkpoints) {
+    if (existing.tokens == tokens && existing.image_path == image_path) {
+      return true;
+    }
+  }
+  if (state_.checkpoints.size() >= kMaxPrefixCheckpoints) {
+    state_.checkpoints.erase(state_.checkpoints.begin());
+  }
+  PrefixCheckpoint checkpoint;
+  checkpoint.tokens = tokens;
+  checkpoint.image_path = image_path;
+  checkpoint.next_rope_position = next_rope_position;
+  size_t ignored_bytes = 0U;
+  for (const LayerState &layer_state : state_.layers) {
+    if (layer_state.recurrent == nullptr) {
+      continue;
+    }
+    memory::BufferPtr conv_copy;
+    memory::BufferPtr rec_copy;
+    OMNI_RETURN_VAL_IF(
+        !memory::AllocateDeviceBuffer(context_.backend, layer_state.convolution->size_bytes(),
+                                      &ignored_bytes, &conv_copy) ||
+            !memory::AllocateDeviceBuffer(context_.backend, layer_state.recurrent->size_bytes(),
+                                          &ignored_bytes, &rec_copy) ||
+            !conv_copy->CopyFromBuffer(*layer_state.convolution) ||
+            !rec_copy->CopyFromBuffer(*layer_state.recurrent),
+        SetError("failed to save recurrent prefix checkpoint"));
+    checkpoint.conv_states.push_back(std::move(conv_copy));
+    checkpoint.recurrent_states.push_back(std::move(rec_copy));
+  }
+  if (context_.dspine != nullptr) {
+    OMNI_RETURN_VAL_IF(!context_.dspine->SaveState(&checkpoint.dspine_snapshot),
+                       SetError("failed to save DSpine prefix checkpoint"));
+    checkpoint.has_dspine = true;
+  }
+  state_.checkpoints.push_back(std::move(checkpoint));
+  return true;
+}
+
+bool Qwen35Executor::RestorePrefixCheckpoint(const PrefixCheckpoint &checkpoint) {
+  size_t rec_index = 0U;
+  for (auto &layer_state : state_.layers) {
+    if (layer_state.recurrent == nullptr) {
+      continue;
+    }
+    OMNI_RETURN_VAL_IF(
+        rec_index >= checkpoint.conv_states.size() ||
+            rec_index >= checkpoint.recurrent_states.size() ||
+            !layer_state.convolution->CopyFromBuffer(*checkpoint.conv_states[rec_index]) ||
+            !layer_state.recurrent->CopyFromBuffer(*checkpoint.recurrent_states[rec_index]),
+        SetError("failed to restore recurrent prefix checkpoint"));
+    ++rec_index;
+  }
+  if (context_.dspine != nullptr && checkpoint.has_dspine) {
+    OMNI_RETURN_VAL_IF(!context_.dspine->RestoreState(checkpoint.dspine_snapshot),
+                       SetError(context_.dspine->error_message()));
+  }
+  state_.used_token_count = static_cast<int32_t>(checkpoint.tokens.size());
+  state_.next_rope_position = checkpoint.next_rope_position;
+  state_.cached_tokens = checkpoint.tokens;
+  return true;
+}
+
+bool Qwen35Executor::Prefill(const GenerationRequest &request, const qwen3::Prompt &prompt,
+                             int32_t *const next_token, GenerationResult *const result) {
   OMNI_RETURN_VAL_IF(next_token == nullptr || result == nullptr,
                      SetError("prefill output is null"));
   const int32_t total = static_cast<int32_t>(prompt.tokens.size());
   const auto &c = model_.model_config();
-  for (int32_t first = 0; first < total;) {
+  const auto is_strict_prefix = [&](const std::vector<int32_t> &prefix,
+                                    const std::string &prefix_image) {
+    if (prefix.empty() || static_cast<int32_t>(prefix.size()) >= total) {
+      return false;
+    }
+    if (prompt.image_offset >= 0 &&
+        static_cast<int32_t>(prefix.size()) > prompt.image_offset &&
+        (prefix_image != request.image_path ||
+         static_cast<int32_t>(prefix.size()) < prompt.image_offset + prompt.image_tokens)) {
+      return false;
+    }
+    return std::equal(prefix.begin(), prefix.end(), prompt.tokens.begin());
+  };
+  int32_t start = 0;
+  if (request.enable_prefix_cache) {
+    if (is_strict_prefix(state_.cached_tokens, state_.cached_image_path) &&
+        static_cast<int32_t>(state_.cached_tokens.size()) == state_.used_token_count) {
+      start = state_.used_token_count;
+    } else {
+      const PrefixCheckpoint *best = nullptr;
+      for (const PrefixCheckpoint &checkpoint : state_.checkpoints) {
+        if (is_strict_prefix(checkpoint.tokens, checkpoint.image_path) &&
+            (best == nullptr || checkpoint.tokens.size() > best->tokens.size())) {
+          best = &checkpoint;
+        }
+      }
+      if (best != nullptr) {
+        OMNI_RETURN_VAL_IF(!RestorePrefixCheckpoint(*best), false);
+        start = static_cast<int32_t>(best->tokens.size());
+      } else {
+        OMNI_RETURN_VAL_IF(!ResetState(), false);
+      }
+    }
+  }
+  for (int32_t first = start; first < total;) {
     int32_t segment_end = total;
     if (prompt.image_offset > first) {
       segment_end = prompt.image_offset;
@@ -335,13 +461,21 @@ bool Qwen35Executor::Prefill(const qwen3::Prompt &prompt, int32_t *const next_to
   }
   state_.used_token_count = total;
   state_.next_rope_position = prompt.next_position;
+  state_.cached_tokens = prompt.tokens;
+  state_.pending_token_id = *next_token;
+  if (request.enable_prefix_cache && (prompt.image_tokens > 0 || total >= 64)) {
+    OMNI_RETURN_VAL_IF(!SavePrefixCheckpoint(prompt.tokens, request.image_path,
+                                             prompt.next_position),
+                       false);
+  }
   const int32_t positions[] = {prompt.next_position, prompt.next_position, prompt.next_position};
   OMNI_RETURN_VAL_IF(
       !context_.buffers.at("positions")->CopyFromHost(positions, sizeof(positions)) ||
           !context_.buffers.at("cache_position")->CopyFromHost(&total, sizeof(total)),
       SetError("failed to initialize decode positions"));
   result->backend_name = "native_" + model_.compute_backend() + "(omni-runtime)";
-  result->prefill_token_count = total;
+  result->prefill_token_count = total - start;
+  result->cached_prefix_token_count = start;
   result->prompt_token_ids = prompt.tokens;
   result->vision_token_count = prompt.image_tokens;
   result->gpu_memory_bytes =
@@ -353,6 +487,17 @@ bool Qwen35Executor::EncodeImage(const GenerationRequest &request, qwen3::Prompt
                                  GenerationResult *const result) {
   OMNI_RETURN_VAL_IF(prompt == nullptr || result == nullptr, SetError("vision output is null"));
   if (request.image_path.empty()) {
+    return true;
+  }
+  if (request.enable_prefix_cache && request.image_path == state_.cached_image_path &&
+      state_.cached_image_tokens > 0) {
+    prompt->image_tokens = state_.cached_image_tokens;
+    prompt->image_grid_height = state_.cached_image_grid_height;
+    prompt->image_grid_width = state_.cached_image_grid_width;
+    result->vision_time_ms = 0.0;
+    result->is_vision_cache_hit = true;
+    result->input_image_size = state_.cached_input_image_size;
+    result->resized_image_size = state_.cached_resized_image_size;
     return true;
   }
   const auto &v = model_.model_config().vision;
@@ -369,31 +514,48 @@ bool Qwen35Executor::EncodeImage(const GenerationRequest &request, qwen3::Prompt
   OMNI_RETURN_VAL_IF(grid.merged_token_count > model_.config().max_context_tokens() ||
                          pixels.size() > context_.buffers.at("vision_source")->size_bytes(),
                      SetError("input image exceeds allocated context storage"));
-  auto bindings = Bindings();
-  OMNI_RETURN_VAL_IF(!qwen3::BindVisionDimensions(v, grid, width_pixels, height_pixels, &bindings),
-                     false);
-  std::vector<backend::ComputeNode> nodes;
-  OMNI_RETURN_VAL_IF(!graph_config_.AppendSections({"vision"}, bindings, {}, &nodes), false);
-  const auto readback = memory::Buffer::CreateDeviceBufferView(
-      context_.buffers.at("image_embedding"), 0U, sizeof(float));
-  std::unique_ptr<backend::ExecutionPlan> plan;
-  OMNI_RETURN_VAL_IF(readback == nullptr ||
-                         !context_.backend->CreateExecutionPlan(ComputeType(), nodes,
-                                                                readback->allocation(), &plan),
-                     SetError("failed to prepare vision execution graph"));
+  const VisionPlanKey key{
+      .input_width_pixels = width_pixels,
+      .input_height_pixels = height_pixels,
+      .grid_height = grid.height_patches,
+      .grid_width = grid.width_patches,
+  };
+  if (context_.vision_plan == nullptr || !(context_.vision_plan_key == key)) {
+    context_.vision_plan.reset();
+    auto bindings = Bindings();
+    OMNI_RETURN_VAL_IF(
+        !qwen3::BindVisionDimensions(v, grid, width_pixels, height_pixels, &bindings), false);
+    std::vector<backend::ComputeNode> nodes;
+    OMNI_RETURN_VAL_IF(!graph_config_.AppendSections({"vision"}, bindings, {}, &nodes), false);
+    const auto readback = memory::Buffer::CreateDeviceBufferView(
+        context_.buffers.at("image_embedding"), 0U, sizeof(float));
+    OMNI_RETURN_VAL_IF(readback == nullptr ||
+                           !context_.backend->CreateExecutionPlan(ComputeType(), nodes,
+                                                                  readback->allocation(),
+                                                                  &context_.vision_plan),
+                       SetError("failed to prepare vision execution graph"));
+    context_.vision_plan_key = key;
+  }
   float first_embedding = 0.0F;
   double graph_time_ms = 0.0;
-  OMNI_RETURN_VAL_IF(!context_.timer->Start() ||
-                         !context_.buffers.at("vision_source")->CopyDataFromVector(pixels) ||
-                         !plan->Run(sizeof(first_embedding), &first_embedding, &graph_time_ms) ||
-                         !context_.timer->Stop(&result->vision_time_ms),
-                     SetError("vision execution failed"));
+  OMNI_RETURN_VAL_IF(
+      !context_.timer->Start() ||
+          !context_.buffers.at("vision_source")->CopyDataFromVector(pixels) ||
+          !context_.vision_plan->Run(sizeof(first_embedding), &first_embedding, &graph_time_ms) ||
+          !context_.timer->Stop(&result->vision_time_ms),
+      SetError("vision execution failed"));
   prompt->image_tokens = grid.merged_token_count;
   prompt->image_grid_height = grid.height_patches / v.merge_size;
   prompt->image_grid_width = grid.width_patches / v.merge_size;
   result->input_image_size = {width_pixels, height_pixels};
   result->resized_image_size = {grid.width_patches * v.patch_size,
                                 grid.height_patches * v.patch_size};
+  state_.cached_image_path = request.image_path;
+  state_.cached_image_tokens = prompt->image_tokens;
+  state_.cached_image_grid_height = prompt->image_grid_height;
+  state_.cached_image_grid_width = prompt->image_grid_width;
+  state_.cached_input_image_size = result->input_image_size;
+  state_.cached_resized_image_size = result->resized_image_size;
   return true;
 }
 

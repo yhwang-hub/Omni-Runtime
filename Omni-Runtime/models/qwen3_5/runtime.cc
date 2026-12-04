@@ -153,6 +153,9 @@ bool Qwen35Executor::ResetState() {
   state_.used_token_count = 0;
   state_.next_rope_position = 0;
   state_.last_verify_count = 0;
+  state_.pending_token_id = -1;
+  state_.cached_tokens.clear();
+  state_.pending_verify_tokens.clear();
   if (context_.dspine != nullptr) {
     OMNI_RETURN_VAL_IF(!context_.dspine->Reset(), SetError(context_.dspine->error_message()));
   }

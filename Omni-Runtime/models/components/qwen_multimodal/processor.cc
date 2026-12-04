@@ -40,11 +40,16 @@ bool QwenProcessor::Prepare(const GenerationRequest &request, const int32_t imag
   error_message->clear();
   std::string text;
   const Qwen3VLChatTemplate chat;
+  const bool is_formatted =
+      request.messages.empty()
+          ? chat.BuildUserPrompt(request.prompt, !request.image_path.empty(), &text)
+          : chat.BuildConversationPrompt(request.messages, !request.image_path.empty(), &text);
   OMNI_RETURN_VAL_IF(
-      !chat.BuildUserPrompt(request.prompt, !request.image_path.empty(), &text) ||
-          !tokenizer_->Encode(text, &prompt->tokens),
+      !is_formatted || !tokenizer_->Encode(text, &prompt->tokens),
       (*error_message = "prompt tokenization failed: " + tokenizer_->error_message(), false));
-  return Expand(image_id, vocabulary_size, max_context_tokens, request.max_new_tokens, prompt,
+  const int32_t required_new_tokens =
+      request.auto_clamp_max_new_tokens ? 1 : request.max_new_tokens;
+  return Expand(image_id, vocabulary_size, max_context_tokens, required_new_tokens, prompt,
                 error_message);
 }
 

@@ -28,6 +28,7 @@ public:
 private:
   static constexpr int32_t kPrefillBatchTokens = 512;
   static constexpr int32_t kMaxVerifyTokens = 8;
+  static constexpr size_t kMaxPrefixCheckpoints = 4U;
 
   struct LayerState final {
     memory::BufferPtr key;
@@ -41,11 +42,44 @@ private:
     memory::BufferPtr verify_beta;
   };
 
+  struct PrefixCheckpoint final {
+    std::vector<int32_t> tokens;
+    std::string image_path;
+    int32_t next_rope_position = 0;
+    std::vector<memory::BufferPtr> conv_states;
+    std::vector<memory::BufferPtr> recurrent_states;
+    DSpineDrafter::StateSnapshot dspine_snapshot;
+    bool has_dspine = false;
+  };
+
   struct RequestState final {
     std::vector<LayerState> layers;
     int32_t used_token_count = 0;
     int32_t next_rope_position = 0;
     int32_t last_verify_count = 0;
+    int32_t pending_token_id = -1;
+    std::vector<int32_t> cached_tokens;
+    std::vector<int32_t> pending_verify_tokens;
+    std::string cached_image_path;
+    int32_t cached_image_tokens = 0;
+    int32_t cached_image_grid_height = 0;
+    int32_t cached_image_grid_width = 0;
+    ImageSize cached_input_image_size;
+    ImageSize cached_resized_image_size;
+    std::vector<PrefixCheckpoint> checkpoints;
+  };
+
+  struct VisionPlanKey final {
+    int32_t input_width_pixels = 0;
+    int32_t input_height_pixels = 0;
+    int32_t grid_height = 0;
+    int32_t grid_width = 0;
+
+    bool operator==(const VisionPlanKey &other) const {
+      return input_width_pixels == other.input_width_pixels &&
+             input_height_pixels == other.input_height_pixels &&
+             grid_height == other.grid_height && grid_width == other.grid_width;
+    }
   };
 
   struct ExecutionContext final {
@@ -55,6 +89,8 @@ private:
     size_t gpu_memory_bytes = 0U;
     std::unique_ptr<backend::ExecutionPlan> decode_plan;
     std::array<std::unique_ptr<backend::ExecutionPlan>, kMaxVerifyTokens + 1> verify_plans;
+    VisionPlanKey vision_plan_key;
+    std::unique_ptr<backend::ExecutionPlan> vision_plan;
     std::unique_ptr<DSpineDrafter> dspine;
   };
 
@@ -65,13 +101,16 @@ private:
   bool PrepareVerifyPlan(const int32_t token_count);
   bool BackupRecurrentStates();
   bool ReplayRecurrentStates(const int32_t step_count);
+  bool SavePrefixCheckpoint(const std::vector<int32_t> &tokens, const std::string &image_path,
+                            const int32_t next_rope_position);
+  bool RestorePrefixCheckpoint(const PrefixCheckpoint &checkpoint);
   bool Allocate(const std::string &name, const size_t bytes);
   bool AllocateStorage();
   bool ResetState();
   bool EncodeImage(const GenerationRequest &request, qwen3::Prompt *const prompt,
                    GenerationResult *const result);
-  bool Prefill(const qwen3::Prompt &prompt, int32_t *const next_token,
-               GenerationResult *const result);
+  bool Prefill(const GenerationRequest &request, const qwen3::Prompt &prompt,
+               int32_t *const next_token, GenerationResult *const result);
   bool MakeLanguageNodes(const int32_t tokens, const int32_t start, const bool is_decode,
                          const bool is_verify, std::vector<backend::ComputeNode> *const embedding,
                          std::vector<backend::ComputeNode> *const nodes);

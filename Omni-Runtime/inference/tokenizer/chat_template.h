@@ -1,6 +1,9 @@
 #pragma once
 
 #include <string>
+#include <vector>
+
+#include "Omni-Runtime/inference/common/inference_define/inference_define.h"
 
 namespace omni_runtime {
 namespace inference {
@@ -9,6 +12,8 @@ class Qwen3VLChatTemplate final {
 public:
   bool BuildUserPrompt(const std::string &text, const bool has_image,
                        std::string *const prompt) const;
+  bool BuildConversationPrompt(const std::vector<ChatMessage> &messages,
+                               const bool has_fallback_image, std::string *const prompt) const;
 };
 
 // Qwen3.5 keeps the ChatML frame of Qwen3-VL but always opens the assistant turn
@@ -17,6 +22,9 @@ class Qwen3_5ChatTemplate final {
 public:
   bool BuildUserPrompt(const std::string &text, const bool has_image, const bool enable_thinking,
                        std::string *const prompt) const;
+  bool BuildConversationPrompt(const std::vector<ChatMessage> &messages,
+                               const bool has_fallback_image, const bool enable_thinking,
+                               std::string *const prompt) const;
 };
 
 } // namespace inference

@@ -177,7 +177,8 @@ template <typename T> struct CudaOperator<T, backend::Attention> final {
                            false, ERROR, "Invalid compute operation dimensions");
     OMNI_RETURN_VAL_IF_LOG(
         args.is_fp16_key_value &&
-            ((!args.is_fp16_accumulation && !args.is_ggml_softmax) || !std::is_same_v<T, float>),
+            ((!args.is_fp16_attention && !args.is_fp16_accumulation && !args.is_ggml_softmax) ||
+             !std::is_same_v<T, float>),
         false, ERROR, "FP16 key/value storage requires FP32 mixed attention");
     const uint64_t query_count =
         uint64_t(args.query_token_count) * args.query_head_count * args.head_dim;
@@ -261,7 +262,8 @@ template <typename T> struct CudaOperator<T, backend::Attention> final {
       const bool is_vision =
           !args.is_causal && !args.cache_position.IsValid() && args.head_dim == 72 &&
           args.query_head_count == args.key_value_head_count &&
-          args.query_token_count == args.cached_token_count && args.query_token_count % 128 == 0;
+          args.query_token_count == args.cached_token_count && args.query_token_count % 128 == 0 &&
+          (!kernel::jit::JitRuntime::HasSm120() || args.query_token_count <= 512);
       const bool is_language = args.is_causal && args.head_dim == 256;
       if ((is_vision || is_language) && CudaKernelRuntime::HasTensorMma()) {
         const bool is_decode = is_language && args.query_token_count == 1;

@@ -46,6 +46,9 @@ bool Qwen3VLExecutor::AllocateKvCache(const int32_t capacity) {
 bool Qwen3VLExecutor::ResetState() {
   state_.used_token_count = 0;
   state_.next_rope_position = 0;
+  state_.pending_token_id = -1;
+  state_.cached_tokens.clear();
+  state_.pending_verify_tokens.clear();
   return true;
 }
 

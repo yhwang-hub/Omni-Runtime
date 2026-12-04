@@ -64,6 +64,16 @@ private:
     std::vector<memory::BufferPtr> deepstack;
   };
 
+  struct VisionFeatures final {
+    memory::BufferPtr embedding;
+    std::vector<memory::BufferPtr> deepstack_embeddings;
+    ImageSize input_image_size;
+    ImageSize resized_image_size;
+    int32_t token_count = 0;
+    int32_t merged_grid_height = 0;
+    int32_t merged_grid_width = 0;
+  };
+
   struct RequestState final {
     memory::BufferPtr key_cache;
     memory::BufferPtr value_cache;
@@ -71,6 +81,11 @@ private:
     int32_t cache_capacity = 0;
     int32_t used_token_count = 0;
     int32_t next_rope_position = 0;
+    int32_t pending_token_id = -1;
+    std::vector<int32_t> cached_tokens;
+    std::vector<int32_t> pending_verify_tokens;
+    std::string cached_image_path;
+    VisionFeatures cached_vision_features;
   };
 
   static constexpr int32_t kMaxVerifyTokens = 8;
@@ -88,19 +103,12 @@ private:
     std::array<std::unique_ptr<backend::ExecutionPlan>, kMaxVerifyTokens + 1> verify_plans;
   };
 
-  struct VisionFeatures final {
-    memory::BufferPtr embedding;
-    std::vector<memory::BufferPtr> deepstack_embeddings;
-    ImageSize input_image_size;
-    ImageSize resized_image_size;
-    int32_t token_count = 0;
-    int32_t merged_grid_height = 0;
-    int32_t merged_grid_width = 0;
-  };
-
   struct GenerationContext final : public qwen3::Prompt {
     VisionFeatures vision_features;
     int32_t next_token_id = -1;
+    int32_t prefill_prefix_offset = 0;
+    bool enable_prefix_cache = true;
+    std::string image_path;
   };
 
   bool RunDecodeStep(int32_t *const token, double *const elapsed_ms);

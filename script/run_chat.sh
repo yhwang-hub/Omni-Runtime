@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+model_key="qwen3-vl-8b"
+host="127.0.0.1"
+port="8080"
+mode="server"
+
+while (($# > 0)); do
+  case "$1" in
+    --model)
+      model_key="$2"
+      shift 2
+      ;;
+    --host)
+      host="$2"
+      shift 2
+      ;;
+    --port)
+      port="$2"
+      shift 2
+      ;;
+    --cli)
+      mode="cli"
+      shift
+      ;;
+    -h | --help)
+      echo "Usage: ./script/run_chat.sh [--model qwen3-vl-8b|qwen3.8-27b-nvfp4|qwen3.8-27b-fp8] [--host 127.0.0.1] [--port 8080] [--cli]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ "${mode}" == "cli" ]]; then
+  exec python3 "${PROJECT_ROOT}/app/omni_chat.py" --url "http://${host}:${port}"
+fi
+
+case "${model_key}" in
+  qwen3-vl-8b)
+    conf_path="${PROJECT_ROOT}/Omni-Runtime/inference/conf/qwen3_vl_8B_f16.conf"
+    ;;
+  qwen3.8-27b-nvfp4)
+    conf_path="${PROJECT_ROOT}/Omni-Runtime/inference/conf/qwen3_8_27B_nvfp4.conf"
+    ;;
+  qwen3.8-27b-fp8)
+    conf_path="${PROJECT_ROOT}/Omni-Runtime/inference/conf/qwen3_8_27B_fp8.conf"
+    ;;
+  *)
+    echo "Unsupported model: ${model_key}" >&2
+    exit 1
+    ;;
+esac
+
+cd "${PROJECT_ROOT}"
+./script/build.sh --target //app:omni_chat_daemon
+
+exec python3 "${PROJECT_ROOT}/app/omni_server.py" \
+  --daemon "${PROJECT_ROOT}/bazel-bin/app/omni_chat_daemon" \
+  --config "${conf_path}" \
+  --model-name "${model_key}" \
+  --host "${host}" \
+  --port "${port}" \
+  --cwd "${PROJECT_ROOT}"

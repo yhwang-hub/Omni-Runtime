@@ -1,0 +1,516 @@
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <iomanip>
+#include <iostream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "Omni-Runtime/inference/common/inference_define/inference_define.h"
+#include "Omni-Runtime/inference/engine/inference_engine.h"
+#include "Omni-Runtime/utils/utils.h"
+
+namespace omni_runtime {
+namespace app {
+namespace {
+
+std::string EscapeJson(const std::string &text) {
+  std::string escaped;
+  escaped.reserve(text.size() + 16U);
+  for (const unsigned char ch : text) {
+    switch (ch) {
+      case '\"':
+        escaped += "\\\"";
+        break;
+      case '\\':
+        escaped += "\\\\";
+        break;
+      case '\b':
+        escaped += "\\b";
+        break;
+      case '\f':
+        escaped += "\\f";
+        break;
+      case '\n':
+        escaped += "\\n";
+        break;
+      case '\r':
+        escaped += "\\r";
+        break;
+      case '\t':
+        escaped += "\\t";
+        break;
+      default:
+        if (ch < 0x20U) {
+          std::ostringstream hex;
+          hex << "\\u" << std::hex << std::setw(4) << std::setfill('0') << static_cast<int>(ch);
+          escaped += hex.str();
+        } else {
+          escaped.push_back(static_cast<char>(ch));
+        }
+        break;
+    }
+  }
+  return escaped;
+}
+
+class MiniJsonParser final {
+public:
+  explicit MiniJsonParser(const std::string &source) : source_(source) {
+  }
+
+  void SkipWhitespace() {
+    while (pos_ < source_.size() &&
+           (source_[pos_] == ' ' || source_[pos_] == '\t' || source_[pos_] == '\r' ||
+            source_[pos_] == '\n')) {
+      ++pos_;
+    }
+  }
+
+  bool Consume(const char expected) {
+    SkipWhitespace();
+    OMNI_RETURN_VAL_IF(pos_ >= source_.size() || source_[pos_] != expected, false);
+    ++pos_;
+    return true;
+  }
+
+  bool Peek(char *const out) {
+    OMNI_RETURN_VAL_IF(out == nullptr, false);
+    SkipWhitespace();
+    OMNI_RETURN_VAL_IF(pos_ >= source_.size(), false);
+    *out = source_[pos_];
+    return true;
+  }
+
+  bool ParseString(std::string *const out) {
+    OMNI_RETURN_VAL_IF(out == nullptr || !Consume('\"'), false);
+    out->clear();
+    while (pos_ < source_.size()) {
+      const char ch = source_[pos_];
+      ++pos_;
+      if (ch == '\"') {
+        return true;
+      }
+      if (ch != '\\') {
+        out->push_back(ch);
+        continue;
+      }
+      OMNI_RETURN_VAL_IF(pos_ >= source_.size(), false);
+      const char esc = source_[pos_];
+      ++pos_;
+      switch (esc) {
+        case '\"':
+          out->push_back('\"');
+          break;
+        case '\\':
+          out->push_back('\\');
+          break;
+        case '/':
+          out->push_back('/');
+          break;
+        case 'b':
+          out->push_back('\b');
+          break;
+        case 'f':
+          out->push_back('\f');
+          break;
+        case 'n':
+          out->push_back('\n');
+          break;
+        case 'r':
+          out->push_back('\r');
+          break;
+        case 't':
+          out->push_back('\t');
+          break;
+        case 'u': {
+          OMNI_RETURN_VAL_IF(pos_ + 4U > source_.size(), false);
+          uint32_t codepoint = 0U;
+          for (size_t i = 0U; i < 4U; ++i) {
+            const char hex = source_[pos_ + i];
+            codepoint <<= 4U;
+            if (hex >= '0' && hex <= '9') {
+              codepoint |= static_cast<uint32_t>(hex - '0');
+            } else if (hex >= 'a' && hex <= 'f') {
+              codepoint |= static_cast<uint32_t>(hex - 'a' + 10);
+            } else if (hex >= 'A' && hex <= 'F') {
+              codepoint |= static_cast<uint32_t>(hex - 'A' + 10);
+            } else {
+              return false;
+            }
+          }
+          pos_ += 4U;
+          if (codepoint < 0x80U) {
+            out->push_back(static_cast<char>(codepoint));
+          } else if (codepoint < 0x800U) {
+            out->push_back(static_cast<char>(0xC0U | (codepoint >> 6U)));
+            out->push_back(static_cast<char>(0x80U | (codepoint & 0x3FU)));
+          } else {
+            out->push_back(static_cast<char>(0xE0U | (codepoint >> 12U)));
+            out->push_back(static_cast<char>(0x80U | ((codepoint >> 6U) & 0x3FU)));
+            out->push_back(static_cast<char>(0x80U | (codepoint & 0x3FU)));
+          }
+          break;
+        }
+        default:
+          return false;
+      }
+    }
+    return false;
+  }
+
+  bool ParseInt32(int32_t *const out) {
+    OMNI_RETURN_VAL_IF(out == nullptr, false);
+    SkipWhitespace();
+    const size_t start = pos_;
+    if (pos_ < source_.size() && source_[pos_] == '-') {
+      ++pos_;
+    }
+    while (pos_ < source_.size() && source_[pos_] >= '0' && source_[pos_] <= '9') {
+      ++pos_;
+    }
+    OMNI_RETURN_VAL_IF(pos_ == start, false);
+    *out = std::stoi(source_.substr(start, pos_ - start));
+    return true;
+  }
+
+  bool ParseBool(bool *const out) {
+    OMNI_RETURN_VAL_IF(out == nullptr, false);
+    SkipWhitespace();
+    if (source_.compare(pos_, 4U, "true") == 0) {
+      pos_ += 4U;
+      *out = true;
+      return true;
+    }
+    if (source_.compare(pos_, 5U, "false") == 0) {
+      pos_ += 5U;
+      *out = false;
+      return true;
+    }
+    return false;
+  }
+
+  bool SkipValue() {
+    char ch = '\0';
+    OMNI_RETURN_VAL_IF(!Peek(&ch), false);
+    if (ch == '\"') {
+      std::string ignored;
+      return ParseString(&ignored);
+    }
+    if (ch == '{') {
+      OMNI_RETURN_VAL_IF(!Consume('{'), false);
+      if (Peek(&ch) && ch == '}') {
+        return Consume('}');
+      }
+      while (true) {
+        std::string key;
+        OMNI_RETURN_VAL_IF(!ParseString(&key) || !Consume(':') || !SkipValue(), false);
+        OMNI_RETURN_VAL_IF(!Peek(&ch), false);
+        if (ch == ',') {
+          OMNI_RETURN_VAL_IF(!Consume(','), false);
+          continue;
+        }
+        return Consume('}');
+      }
+    }
+    if (ch == '[') {
+      OMNI_RETURN_VAL_IF(!Consume('['), false);
+      if (Peek(&ch) && ch == ']') {
+        return Consume(']');
+      }
+      while (true) {
+        OMNI_RETURN_VAL_IF(!SkipValue() || !Peek(&ch), false);
+        if (ch == ',') {
+          OMNI_RETURN_VAL_IF(!Consume(','), false);
+          continue;
+        }
+        return Consume(']');
+      }
+    }
+    while (pos_ < source_.size() && source_[pos_] != ',' && source_[pos_] != '}' &&
+           source_[pos_] != ']' && source_[pos_] != ' ' && source_[pos_] != '\n') {
+      ++pos_;
+    }
+    return true;
+  }
+
+private:
+  const std::string &source_;
+  size_t pos_ = 0U;
+};
+
+struct DaemonCommand final {
+  std::string type;
+  std::string id;
+  inference::GenerationRequest request;
+};
+
+bool ParseMessageObject(MiniJsonParser *const parser, inference::ChatMessage *const message) {
+  OMNI_RETURN_VAL_IF(parser == nullptr || message == nullptr || !parser->Consume('{'), false);
+  char ch = '\0';
+  if (parser->Peek(&ch) && ch == '}') {
+    return parser->Consume('}');
+  }
+  while (true) {
+    std::string key;
+    OMNI_RETURN_VAL_IF(!parser->ParseString(&key) || !parser->Consume(':'), false);
+    if (key == "role") {
+      OMNI_RETURN_VAL_IF(!parser->ParseString(&message->role), false);
+    } else if (key == "content") {
+      OMNI_RETURN_VAL_IF(!parser->ParseString(&message->content), false);
+    } else if (key == "has_image") {
+      OMNI_RETURN_VAL_IF(!parser->ParseBool(&message->has_image), false);
+    } else {
+      OMNI_RETURN_VAL_IF(!parser->SkipValue(), false);
+    }
+    OMNI_RETURN_VAL_IF(!parser->Peek(&ch), false);
+    if (ch == ',') {
+      OMNI_RETURN_VAL_IF(!parser->Consume(','), false);
+      continue;
+    }
+    return parser->Consume('}');
+  }
+}
+
+bool ParseCommandLine(const std::string &line, DaemonCommand *const command) {
+  OMNI_RETURN_VAL_IF(command == nullptr, false);
+  *command = DaemonCommand{};
+  command->request.max_new_tokens = 2048;
+  command->request.auto_clamp_max_new_tokens = true;
+  MiniJsonParser parser(line);
+  OMNI_RETURN_VAL_IF(!parser.Consume('{'), false);
+  char ch = '\0';
+  if (parser.Peek(&ch) && ch == '}') {
+    return parser.Consume('}');
+  }
+  while (true) {
+    std::string key;
+    OMNI_RETURN_VAL_IF(!parser.ParseString(&key) || !parser.Consume(':'), false);
+    if (key == "type") {
+      OMNI_RETURN_VAL_IF(!parser.ParseString(&command->type), false);
+    } else if (key == "id") {
+      OMNI_RETURN_VAL_IF(!parser.ParseString(&command->id), false);
+    } else if (key == "prompt") {
+      OMNI_RETURN_VAL_IF(!parser.ParseString(&command->request.prompt), false);
+    } else if (key == "image_path") {
+      OMNI_RETURN_VAL_IF(!parser.ParseString(&command->request.image_path), false);
+    } else if (key == "max_new_tokens") {
+      OMNI_RETURN_VAL_IF(!parser.ParseInt32(&command->request.max_new_tokens), false);
+    } else if (key == "is_speculative_enabled") {
+      OMNI_RETURN_VAL_IF(!parser.ParseBool(&command->request.is_speculative_enabled), false);
+    } else if (key == "enable_prefix_cache") {
+      OMNI_RETURN_VAL_IF(!parser.ParseBool(&command->request.enable_prefix_cache), false);
+    } else if (key == "auto_clamp_max_new_tokens") {
+      OMNI_RETURN_VAL_IF(!parser.ParseBool(&command->request.auto_clamp_max_new_tokens), false);
+    } else if (key == "messages") {
+      OMNI_RETURN_VAL_IF(!parser.Consume('['), false);
+      if (!parser.Peek(&ch)) {
+        return false;
+      }
+      if (ch == ']') {
+        OMNI_RETURN_VAL_IF(!parser.Consume(']'), false);
+      } else {
+        while (true) {
+          inference::ChatMessage message;
+          OMNI_RETURN_VAL_IF(!ParseMessageObject(&parser, &message), false);
+          command->request.messages.push_back(std::move(message));
+          OMNI_RETURN_VAL_IF(!parser.Peek(&ch), false);
+          if (ch == ',') {
+            OMNI_RETURN_VAL_IF(!parser.Consume(','), false);
+            continue;
+          }
+          OMNI_RETURN_VAL_IF(!parser.Consume(']'), false);
+          break;
+        }
+      }
+    } else if (key == "stop_sequences") {
+      OMNI_RETURN_VAL_IF(!parser.Consume('['), false);
+      if (!parser.Peek(&ch)) {
+        return false;
+      }
+      if (ch == ']') {
+        OMNI_RETURN_VAL_IF(!parser.Consume(']'), false);
+      } else {
+        while (true) {
+          std::string stop;
+          OMNI_RETURN_VAL_IF(!parser.ParseString(&stop), false);
+          command->request.stop_sequences.push_back(std::move(stop));
+          OMNI_RETURN_VAL_IF(!parser.Peek(&ch), false);
+          if (ch == ',') {
+            OMNI_RETURN_VAL_IF(!parser.Consume(','), false);
+            continue;
+          }
+          OMNI_RETURN_VAL_IF(!parser.Consume(']'), false);
+          break;
+        }
+      }
+    } else {
+      OMNI_RETURN_VAL_IF(!parser.SkipValue(), false);
+    }
+    OMNI_RETURN_VAL_IF(!parser.Peek(&ch), false);
+    if (ch == ',') {
+      OMNI_RETURN_VAL_IF(!parser.Consume(','), false);
+      continue;
+    }
+    return parser.Consume('}');
+  }
+}
+
+class ChatDaemon final {
+public:
+  bool Init(const std::string &config_path) {
+    OMNI_RETURN_VAL_IF(!engine_.Init(config_path), false);
+    return true;
+  }
+
+  const std::string &error_message() const {
+    return engine_.error_message();
+  }
+
+  void Run() {
+    EmitLine("{\"type\":\"ready\",\"model\":\"" +
+             EscapeJson(engine_.model()->descriptor().architecture) + "\",\"backend\":\"" + EscapeJson(engine_.compute_backend()) +
+             "\",\"supports_images\":" +
+             (engine_.model()->descriptor().supports_images ? "true" : "false") + "}");
+    std::thread reader([this]() { ReadLoop(); });
+    while (true) {
+      DaemonCommand command;
+      {
+        std::unique_lock<std::mutex> lock(queue_mutex_);
+        queue_cv_.wait(lock, [this]() { return is_eof_ || !queue_.empty(); });
+        if (queue_.empty()) {
+          break;
+        }
+        command = std::move(queue_.front());
+        queue_.pop_front();
+        active_id_ = command.id;
+        is_cancel_requested_.store(false, std::memory_order_release);
+      }
+      ProcessGenerate(&command);
+      {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        active_id_.clear();
+      }
+    }
+    reader.join();
+  }
+
+private:
+  void EmitLine(const std::string &json_line) {
+    std::lock_guard<std::mutex> lock(output_mutex_);
+    std::cout << json_line << '\n' << std::flush;
+  }
+
+  void ReadLoop() {
+    std::string line;
+    while (std::getline(std::cin, line)) {
+      if (line.empty()) {
+        continue;
+      }
+      DaemonCommand command;
+      if (!ParseCommandLine(line, &command)) {
+        EmitLine("{\"type\":\"error\",\"id\":\"\",\"message\":\"invalid json command\"}");
+        continue;
+      }
+      if (command.type == "cancel") {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (command.id.empty() || command.id == active_id_) {
+          is_cancel_requested_.store(true, std::memory_order_release);
+        }
+        continue;
+      }
+      if (command.type == "quit") {
+        break;
+      }
+      if (command.type == "generate") {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        queue_.push_back(std::move(command));
+        queue_cv_.notify_one();
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(queue_mutex_);
+      is_eof_ = true;
+      is_cancel_requested_.store(true, std::memory_order_release);
+    }
+    queue_cv_.notify_one();
+  }
+
+  void ProcessGenerate(DaemonCommand *const command) {
+    if (command == nullptr) {
+      return;
+    }
+    const std::string request_id = command->id;
+    command->request.stream_callback = [this, &request_id](const std::string &chunk) {
+      if (is_cancel_requested_.load(std::memory_order_acquire)) {
+        return false;
+      }
+      EmitLine("{\"type\":\"token\",\"id\":\"" + EscapeJson(request_id) + "\",\"text\":\"" +
+               EscapeJson(chunk) + "\"}");
+      return !is_cancel_requested_.load(std::memory_order_acquire);
+    };
+    inference::GenerationResult result;
+    if (!engine_.Generate(command->request, &result)) {
+      EmitLine("{\"type\":\"error\",\"id\":\"" + EscapeJson(request_id) + "\",\"message\":\"" +
+               EscapeJson(engine_.error_message()) + "\"}");
+      return;
+    }
+    std::ostringstream done;
+    done << std::fixed << std::setprecision(2) << "{\"type\":\"done\",\"id\":\""
+         << EscapeJson(request_id) << "\",\"prefill_tokens\":" << result.prefill_token_count
+         << ",\"cached_prefix_tokens\":" << result.cached_prefix_token_count
+         << ",\"decode_tokens\":" << result.decode_token_count
+         << ",\"vision_tokens\":" << result.vision_token_count
+         << ",\"vision_time_ms\":" << result.vision_time_ms
+         << ",\"prefill_time_ms\":" << result.prefill_time_ms
+         << ",\"decode_time_ms\":" << result.decode_time_ms
+         << ",\"draft_time_ms\":" << result.draft_time_ms
+         << ",\"prefill_tps\":" << result.prefill_tokens_per_second()
+         << ",\"decode_tps\":" << result.decode_tokens_per_second()
+         << ",\"spec_accept_rate\":" << result.speculative_accept_rate()
+         << ",\"avg_tok_per_step\":" << result.average_tokens_per_step()
+         << ",\"is_vision_cache_hit\":" << (result.is_vision_cache_hit ? "true" : "false")
+         << ",\"is_truncated\":" << (result.is_truncated_by_length ? "true" : "false")
+         << ",\"is_cancelled\":" << (result.is_cancelled ? "true" : "false") << "}";
+    EmitLine(done.str());
+  }
+
+  inference::InferenceEngine engine_;
+  std::mutex queue_mutex_;
+  std::mutex output_mutex_;
+  std::condition_variable queue_cv_;
+  std::deque<DaemonCommand> queue_;
+  std::string active_id_;
+  std::atomic<bool> is_cancel_requested_{false};
+  bool is_eof_ = false;
+};
+
+} // namespace
+} // namespace app
+} // namespace omni_runtime
+
+int main(int argc, char *argv[]) {
+  std::string config_path;
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--config" && i + 1 < argc) {
+      config_path = argv[i + 1];
+      ++i;
+    }
+  }
+  if (config_path.empty()) {
+    std::cerr << "Usage: omni_chat_daemon --config <path/to/model.conf>\n";
+    return 1;
+  }
+  omni_runtime::app::ChatDaemon daemon;
+  if (!daemon.Init(config_path)) {
+    std::cerr << "Failed to initialize Omni-Runtime daemon: " << daemon.error_message() << "\n";
+    return 1;
+  }
+  daemon.Run();
+  return 0;
+}

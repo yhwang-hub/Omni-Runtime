@@ -82,9 +82,11 @@ bool Qwen3VLExecutor::BuildLanguageBindings(const int32_t token_count, const boo
       workspace.hidden->view().Slice(static_cast<size_t>(token_count - 1) * row_bytes, row_bytes);
   bindings->values["last_hidden"] = last_hidden;
   bindings->values["sample_hidden"] = is_verify ? workspace.hidden->view() : last_hidden;
-  if (context.vision_features.embedding != nullptr) {
+  if (context.vision_features.embedding != nullptr &&
+      context.prefill_prefix_offset <= context.image_offset) {
+    const int32_t local_image_offset = context.image_offset - context.prefill_prefix_offset;
     bindings->values["vision_hidden"] = workspace.hidden->view().Slice(
-        static_cast<size_t>(context.image_offset) * row_bytes,
+        static_cast<size_t>(local_image_offset) * row_bytes,
         static_cast<size_t>(context.vision_features.token_count) * row_bytes);
   }
   return true;
@@ -105,8 +107,9 @@ bool Qwen3VLExecutor::BindLanguageLayer(const std::string &variable, const int32
       state_.key_cache->view().Slice(static_cast<size_t>(layer) * cache_bytes, cache_bytes);
   bindings->values["value_cache"] =
       state_.value_cache->view().Slice(static_cast<size_t>(layer) * cache_bytes, cache_bytes);
-  const bool has_deepstack = !is_decode && static_cast<size_t>(layer) <
-                                               context.vision_features.deepstack_embeddings.size();
+  const bool has_deepstack =
+      !is_decode && context.prefill_prefix_offset <= context.image_offset &&
+      static_cast<size_t>(layer) < context.vision_features.deepstack_embeddings.size();
   bindings->values["has_deepstack"] = has_deepstack;
   if (has_deepstack) {
     bindings->values["deepstack_embedding"] =

@@ -77,6 +77,12 @@ private:
 
 class DSpineDrafter final {
 public:
+  struct StateSnapshot final {
+    int32_t ring_position = 0;
+    std::vector<memory::BufferPtr> key_caches;
+    std::vector<memory::BufferPtr> value_caches;
+  };
+
   explicit DSpineDrafter(const DSpineModel &model);
 
   bool Init(const std::shared_ptr<backend::Backend> &backend,
@@ -84,6 +90,8 @@ public:
             const bool is_target_head_soa, const int32_t block_size,
             size_t *const gpu_memory_bytes);
   bool Reset();
+  bool SaveState(StateSnapshot *const snapshot) const;
+  bool RestoreState(const StateSnapshot &snapshot);
   bool AppendContext(const backend::DeviceView &tapped_hidden, const int32_t token_count);
   bool Propose(const int32_t anchor_token, const int32_t max_draft_tokens,
                std::vector<int32_t> *const draft_tokens, double *const elapsed_ms);
