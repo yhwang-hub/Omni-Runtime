@@ -5,7 +5,7 @@
 #include <type_traits>
 
 #include "kernels/kernel_test_utils.h"
-#include "kernels/gqa_attention_kernel/attention_define.h"
+#include "kernels/ops/attention/gqa_attention_kernel/attention_define.h"
 
 namespace omni_runtime::kernels::test {
 

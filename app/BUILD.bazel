@@ -13,8 +13,10 @@ cc_binary(
         "//Omni-Runtime/inference/conf:qwen3_vl_8B_f16.conf",
         "//Omni-Runtime/inference/conf:qwen3_8_27B_nvfp4.conf",
         "//Omni-Runtime/inference/conf:qwen3_8_27B_fp8.conf",
+        "//Omni-Runtime/inference/conf:qwen4-35b-A3B-nvfp4.conf",
         "//Omni-Runtime/models/qwen3_vl:graphs",
         "//Omni-Runtime/models/qwen3_5:graphs",
+        "//Omni-Runtime/models/qwen4:graphs",
         "//Omni-Runtime/kernels:kernel_sources",
     ],
 )

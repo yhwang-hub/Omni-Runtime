@@ -82,6 +82,7 @@ private:
   bool Submit(const void *stream, const std::function<cudaError_t(cudaStream_t)> &operation);
   bool ParallelMatmul(const ScalarType type, const ParallelLinear &operation);
   bool QuantizedMatmul(const QuantizedLinear &operation);
+  bool Q8BfloatMatmul(const QuantizedLinear &operation);
   bool Fp8Matmul(const ScalarType type, const Fp8Linear &operation);
   bool Fp8GemmMatmul(const ScalarType type, const Fp8GemmLinear &operation);
   bool ChunkDeltaNet(const GatedDeltaNet &operation);

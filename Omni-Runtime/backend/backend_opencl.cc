@@ -4,7 +4,7 @@
 #include <vector>
 
 #include "Omni-Runtime/backend/opencl_jit/executor.h"
-#include "Omni-Runtime/kernels/opencl_compute_runtime.h"
+#include "Omni-Runtime/kernels/backends/opencl/opencl_dispatch.h"
 #include "Omni-Runtime/utils/logger.h"
 
 namespace omni_runtime {
@@ -220,78 +220,53 @@ bool OpenCLBackend::InitializeCompute() {
 bool OpenCLBackend::Compute(const ScalarType type, const ComputeOperation &operation) {
   OMNI_RETURN_VAL_IF_LOG(runtime_->executor == nullptr, false, ERROR,
                          "OpenCL compute backend is not initialized");
-  const auto launch = [&]<typename T>() {
-    return std::visit(
-        [&](const auto &args) {
-          if constexpr (std::is_same_v<std::decay_t<decltype(args)>, ParallelLinear>) {
-            OMNI_RETURN_VAL_IF(!ValidateParallelLinear(type, kind(), args), false);
-            bool is_enabled = false;
-            OMNI_RETURN_VAL_IF(!GetParallelExecutionEnabled(&is_enabled), false);
-            if (!is_enabled) {
-              for (const Linear &projection : args.projections) {
-                OMNI_RETURN_VAL_IF(!Compute(type, ComputeOperation(projection)), false);
-              }
-              return true;
-            }
-            if (args.projections.front().rows > 1) {
-              std::vector<OpenCLInvocation> branches;
-              for (const Linear &projection : args.projections) {
-                OpenCLInvocation branch;
-                branch.type = type;
-                branch.has_nvidia_mma = runtime_->executor->HasNvidiaMma();
-                branch.compute_unit_count = runtime_->executor->compute_unit_count();
-                OMNI_RETURN_VAL_IF(
-                    !kernels::runtime::OpenCLOperator<Linear>::Make(projection, &branch), false);
-                branches.push_back(std::move(branch));
-              }
-              const auto &first = branches.front();
-              const bool can_combine =
-                  std::all_of(branches.begin(), branches.end(), [&first](const auto &branch) {
-                    return branch.entry == first.entry &&
-                           branch.build_defines == first.build_defines &&
-                           branch.local_size == first.local_size;
-                  });
-              if (!can_combine) {
-                for (const auto &branch : branches) {
-                  OMNI_RETURN_VAL_IF(!runtime_->executor->Launch(branch), false);
-                }
-                return true;
-              }
-            }
-            OpenCLInvocation invocation;
-            invocation.type = type;
-            invocation.has_nvidia_mma = runtime_->executor->HasNvidiaMma();
-            invocation.compute_unit_count = runtime_->executor->compute_unit_count();
-            OMNI_RETURN_VAL_IF(
-                !kernels::runtime::OpenCLOperator<ParallelLinear>::Make(args, &invocation), false);
-            return runtime_->executor->Launch(invocation);
-          } else {
-            using Operator = kernels::runtime::OpenCLOperator<std::decay_t<decltype(args)>>;
-            OpenCLInvocation invocation;
-            invocation.type = type;
-            invocation.has_nvidia_mma = runtime_->executor->HasNvidiaMma();
-            invocation.compute_unit_count = runtime_->executor->compute_unit_count();
-            OMNI_RETURN_VAL_IF(!Operator::Make(args, &invocation), false);
-            if constexpr (requires { Operator::Run(invocation, runtime_->executor.get()); }) {
-              return Operator::Run(invocation, runtime_->executor.get());
-            }
-            return runtime_->executor->Launch(invocation);
-          }
-        },
-        operation);
-  };
-  bool is_successful = false;
-  switch (type) {
-  case ScalarType::kFloat32:
-    is_successful = launch.template operator()<float>();
-    break;
-  case ScalarType::kFloat16:
-    is_successful = launch.template operator()<Float16>();
-    break;
-  case ScalarType::kBFloat16:
-    is_successful = launch.template operator()<BFloat16>();
-    break;
+  if (const auto *const args = std::get_if<ParallelLinear>(&operation)) {
+    OMNI_RETURN_VAL_IF(!ValidateParallelLinear(type, kind(), *args), false);
+    bool is_enabled = false;
+    OMNI_RETURN_VAL_IF(!GetParallelExecutionEnabled(&is_enabled), false);
+    if (!is_enabled) {
+      for (const Linear &projection : args->projections) {
+        OMNI_RETURN_VAL_IF(!Compute(type, ComputeOperation(projection)), false);
+      }
+      return true;
+    }
+    if (args->projections.front().rows > 1) {
+      std::vector<OpenCLInvocation> branches;
+      for (const Linear &projection : args->projections) {
+        OpenCLInvocation branch;
+        branch.type = type;
+        branch.has_nvidia_mma = runtime_->executor->HasNvidiaMma();
+        branch.compute_unit_count = runtime_->executor->compute_unit_count();
+        OMNI_RETURN_VAL_IF(
+            !kernels::opencl_backend::OpenCLDispatcher::MakeLinearInvocation(projection, &branch),
+            false);
+        branches.push_back(std::move(branch));
+      }
+      const auto &first = branches.front();
+      const bool can_combine =
+          std::all_of(branches.begin(), branches.end(), [&first](const auto &branch) {
+            return branch.entry == first.entry && branch.build_defines == first.build_defines &&
+                   branch.local_size == first.local_size;
+          });
+      if (!can_combine) {
+        for (const auto &branch : branches) {
+          OMNI_RETURN_VAL_IF(!runtime_->executor->Launch(branch), false);
+        }
+        return true;
+      }
+    }
+    OpenCLInvocation invocation;
+    invocation.type = type;
+    invocation.has_nvidia_mma = runtime_->executor->HasNvidiaMma();
+    invocation.compute_unit_count = runtime_->executor->compute_unit_count();
+    OMNI_RETURN_VAL_IF(
+        !kernels::opencl_backend::OpenCLDispatcher::MakeParallelLinearInvocation(*args,
+                                                                                 &invocation),
+        false);
+    return runtime_->executor->Launch(invocation);
   }
+  const bool is_successful =
+      kernels::opencl_backend::OpenCLDispatcher::Dispatch(type, operation, runtime_->executor.get());
   OMNI_RETURN_VAL_IF_LOG(!is_successful, false, ERROR, "OpenCL compute operation failed");
   return true;
 }
