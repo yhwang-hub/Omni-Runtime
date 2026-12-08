@@ -121,7 +121,7 @@ bool OpenCLExecutor::Initialize(void *const context, void *const device, void *c
   const char *const profile = std::getenv("OMNI_OPENCL_PROFILE");
   runtime_->enable_profiling = profile != nullptr && std::string(profile) == "1";
   runtime_->root = FindLibraryRoot() / "kernels";
-  OMNI_RETURN_VAL_IF(!ReadSource(runtime_->root / "common/opencl_common.cl", &runtime_->prelude),
+  OMNI_RETURN_VAL_IF(!ReadSource(runtime_->root / "common/opencl/opencl_common.cl", &runtime_->prelude),
                      false);
   size_t vendor_bytes = 0U;
   OMNI_RETURN_VAL_IF_LOG(
@@ -146,7 +146,7 @@ bool OpenCLExecutor::Initialize(void *const context, void *const device, void *c
     runtime_->has_nvidia_fp8 = major > 8U || (major == 8U && minor >= 9U);
     if (runtime_->has_nvidia_mma) {
       std::string mma_source;
-      OMNI_RETURN_VAL_IF(!ReadSource(runtime_->root / "common/opencl_mma.cl", &mma_source), false);
+      OMNI_RETURN_VAL_IF(!ReadSource(runtime_->root / "common/opencl/opencl_mma.cl", &mma_source), false);
       runtime_->prelude += "\n" + mma_source;
     }
   }

@@ -5,6 +5,7 @@ import argparse
 import base64
 import hashlib
 import json
+import mimetypes
 import os
 import queue
 import subprocess
@@ -12,10 +13,20 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from server_services import (
+    HardwareMonitor,
+    ModelCatalog,
+    SessionStore,
+    ToolManager,
+    parse_conf_file,
+)
 
 
 class ThinkStreamSplitter:
@@ -82,6 +93,7 @@ MODEL_CONFIGS: Dict[str, str] = {
     "qwen3-vl-8b": "Omni-Runtime/inference/conf/qwen3_vl_8B_f16.conf",
     "qwen3.8-27b-nvfp4": "Omni-Runtime/inference/conf/qwen3_8_27B_nvfp4.conf",
     "qwen3.8-27b-fp8": "Omni-Runtime/inference/conf/qwen3_8_27B_fp8.conf",
+    "qwen4-35b-A3B-nvfp4": "Omni-Runtime/inference/conf/qwen4-35b-A3B-nvfp4.conf",
 }
 
 
@@ -153,7 +165,17 @@ class OmniDaemonClient:
 
     @property
     def model_info(self) -> Dict[str, Any]:
-        return dict(self._ready_info)
+        info = dict(self._ready_info)
+        conf_kv = parse_conf_file(Path(self._config_path))
+        info["max_context_tokens"] = int(conf_kv.get("max_context_tokens", "8192"))
+        info["has_draft"] = bool(conf_kv.get("draft_model_path", ""))
+        info["draft_block_size"] = int(conf_kv.get("draft_block_size", "0"))
+        info["compute_dtype"] = conf_kv.get("compute_dtype", "auto")
+        return info
+
+    @property
+    def project_root(self) -> Path:
+        return Path(self._cwd)
 
     def _read_stdout(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None
@@ -180,9 +202,16 @@ class OmniDaemonClient:
         for q in list(self._queues.values()):
             q.put({"type": "error", "message": "daemon process exited"})
 
-    def resolve_image(self, image_url: str) -> str:
-        """Converts data:image/...;base64,... or file:// URL to a deterministic local file path."""
+    def resolve_image(self, image_url: str, session_store: Optional[SessionStore] = None) -> str:
+        """Converts data:image/...;base64,..., /v1/uploads/..., or file:// URL to a local path."""
+        if image_url.startswith("/v1/uploads/") and session_store is not None:
+            resolved = session_store.resolve_upload_path(image_url)
+            if resolved is not None:
+                return str(resolved)
         if image_url.startswith("data:"):
+            if session_store is not None:
+                _, path = session_store.save_data_url(image_url)
+                return str(path)
             header, _, b64_data = image_url.partition(",")
             raw = base64.b64decode(b64_data)
             ext = ".jpg"
@@ -248,6 +277,7 @@ def parse_openai_messages(
     daemon: OmniDaemonClient,
     raw_messages: List[Dict[str, Any]],
     strip_thinking: bool,
+    session_store: Optional[SessionStore] = None,
 ) -> Tuple[List[Dict[str, Any]], str]:
     parsed: List[Dict[str, Any]] = []
     image_path = ""
@@ -269,7 +299,7 @@ def parse_openai_messages(
                     url_obj = part.get("image_url", {})
                     url = url_obj.get("url", "") if isinstance(url_obj, dict) else str(url_obj)
                     if url:
-                        image_path = daemon.resolve_image(url)
+                        image_path = daemon.resolve_image(url, session_store)
                         has_image = True
         text = "".join(text_parts)
         if strip_thinking and role == "assistant":
@@ -280,7 +310,30 @@ def parse_openai_messages(
     return parsed, image_path
 
 
-def make_handler(daemon: OmniDaemonClient, web_root: Path):
+def make_handler(
+    daemon: OmniDaemonClient,
+    web_root: Path,
+    session_store: SessionStore,
+    monitor: HardwareMonitor,
+    catalog: ModelCatalog,
+    tools: ToolManager,
+):
+    def _health_payload() -> Dict[str, Any]:
+        info = daemon.model_info
+        return {
+            "status": "ok",
+            "model": daemon.model_alias,
+            "available_models": daemon.available_models(),
+            "architecture": info.get("model", ""),
+            "backend": info.get("backend", ""),
+            "supports_images": info.get("supports_images", False),
+            "max_context_tokens": info.get("max_context_tokens", 8192),
+            "has_draft": info.get("has_draft", False),
+            "draft_block_size": info.get("draft_block_size", 0),
+            "compute_dtype": info.get("compute_dtype", "auto"),
+            "uptime_sec": round(monitor.uptime_sec, 1),
+        }
+
     class OmniRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -294,7 +347,19 @@ def make_handler(daemon: OmniDaemonClient, web_root: Path):
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_file(self, file_path: Path, content_type: Optional[str] = None) -> None:
+            raw = file_path.read_bytes()
+            ctype = content_type or mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+            if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+                ctype += "; charset=utf-8"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             self.wfile.write(raw)
 
@@ -302,26 +367,25 @@ def make_handler(daemon: OmniDaemonClient, web_root: Path):
             self.send_response(204)
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-        def do_GET(self) -> None:
-            if self.path == "/health":
-                info = daemon.model_info
-                self._send_json(
-                    200,
-                    {
-                        "status": "ok",
-                        "model": daemon.model_alias,
-                        "available_models": daemon.available_models(),
-                        "architecture": info.get("model", ""),
-                        "backend": info.get("backend", ""),
-                        "supports_images": info.get("supports_images", False),
-                    },
-                )
+        def do_DELETE(self) -> None:
+            path = urllib.parse.urlsplit(self.path).path
+            if path.startswith("/v1/sessions/"):
+                sid = path[len("/v1/sessions/") :]
+                ok = session_store.delete_session(sid)
+                self._send_json(200, {"deleted": ok, "id": sid})
                 return
-            if self.path == "/v1/models":
+            self._send_json(404, {"error": {"message": f"Not found: {path}"}})
+
+        def do_GET(self) -> None:
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/health":
+                self._send_json(200, _health_payload())
+                return
+            if path == "/v1/models":
                 now = int(time.time())
                 self._send_json(
                     200,
@@ -340,19 +404,37 @@ def make_handler(daemon: OmniDaemonClient, web_root: Path):
                     },
                 )
                 return
-            if self.path in ("/", "/index.html"):
-                index_file = web_root / "index.html"
-                if index_file.is_file():
-                    raw = index_file.read_bytes()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
+            if path == "/v1/monitor":
+                self._send_json(200, monitor.snapshot(daemon.model_alias, daemon.model_info))
+                return
+            if path == "/v1/models/catalog":
+                snap = monitor.snapshot(daemon.model_alias, daemon.model_info)
+                ram_mib = float(snap.get("hardware", {}).get("ram_total_mib", 0.0))
+                self._send_json(200, catalog.list_catalog(daemon.model_alias, ram_mib))
+                return
+            if path == "/v1/sessions":
+                self._send_json(200, {"sessions": session_store.list_sessions()})
+                return
+            if path == "/v1/tools":
+                self._send_json(200, tools.get_config())
+                return
+            if path.startswith("/v1/uploads/"):
+                upload_file = session_store.resolve_upload_path(path)
+                if upload_file is not None:
+                    self._send_file(upload_file)
                     return
-            self._send_json(404, {"error": {"message": f"Not found: {self.path}"}})
+                self._send_json(404, {"error": {"message": "Upload not found"}})
+                return
+            static_name = "index.html" if path in ("/", "/index.html") else path.lstrip("/")
+            if "/" not in static_name and "\\" not in static_name:
+                candidate = (web_root / static_name).resolve()
+                if candidate.parent == web_root.resolve() and candidate.is_file():
+                    self._send_file(candidate)
+                    return
+            self._send_json(404, {"error": {"message": f"Not found: {path}"}})
 
         def do_POST(self) -> None:
+            path = urllib.parse.urlsplit(self.path).path
             length = int(self.headers.get("Content-Length", "0"))
             raw_body = self.rfile.read(length) if length > 0 else b"{}"
             try:
@@ -361,37 +443,48 @@ def make_handler(daemon: OmniDaemonClient, web_root: Path):
                 self._send_json(400, {"error": {"message": f"Invalid JSON: {exc}"}})
                 return
 
-            if self.path == "/v1/cancel":
+            if path == "/v1/cancel":
                 req_id = str(body.get("request_id", ""))
                 daemon.send_cancel(req_id)
                 self._send_json(200, {"status": "cancel_requested", "request_id": req_id})
                 return
 
-            if self.path == "/v1/models/switch":
+            if path == "/v1/models/switch":
                 target_model = str(body.get("model", "")).strip()
                 try:
-                    info = daemon.switch_model(target_model)
-                    self._send_json(
-                        200,
-                        {
-                            "status": "ok",
-                            "model": daemon.model_alias,
-                            "available_models": daemon.available_models(),
-                            "architecture": info.get("model", ""),
-                            "backend": info.get("backend", ""),
-                            "supports_images": info.get("supports_images", False),
-                        },
-                    )
+                    daemon.switch_model(target_model)
+                    self._send_json(200, _health_payload())
                 except Exception as exc:
                     self._send_json(400, {"error": {"message": str(exc)}})
                 return
 
-            if self.path == "/v1/messages":
+            if path == "/v1/sessions":
+                try:
+                    saved = session_store.save_session(body)
+                    self._send_json(200, {"session": saved})
+                except Exception as exc:
+                    self._send_json(400, {"error": {"message": str(exc)}})
+                return
+
+            if path == "/v1/tools":
+                updated = tools.update_config(body)
+                self._send_json(200, updated)
+                return
+
+            if path == "/v1/tools/web_search":
+                try:
+                    hits = tools.run_web_search(str(body.get("query", "")))
+                    self._send_json(200, {"results": hits})
+                except Exception as exc:
+                    self._send_json(502, {"error": {"message": str(exc)}})
+                return
+
+            if path == "/v1/messages":
                 self._handle_anthropic_messages(body)
                 return
 
-            if self.path != "/v1/chat/completions":
-                self._send_json(404, {"error": {"message": f"Unsupported endpoint: {self.path}"}})
+            if path != "/v1/chat/completions":
+                self._send_json(404, {"error": {"message": f"Unsupported endpoint: {path}"}})
                 return
 
             raw_messages = body.get("messages", [])
@@ -405,10 +498,23 @@ def make_handler(daemon: OmniDaemonClient, web_root: Path):
             is_speculative = bool(body.get("enable_speculative", True))
             enable_cache = bool(body.get("enable_prefix_cache", True))
             strip_thinking = bool(body.get("strip_thinking_history", False))
+            enable_tools = bool(body.get("enable_tools", False))
             stop_raw = body.get("stop", [])
             stop_sequences = [stop_raw] if isinstance(stop_raw, str) else list(stop_raw or [])
 
-            messages, image_path = parse_openai_messages(daemon, raw_messages, strip_thinking)
+            messages, image_path = parse_openai_messages(
+                daemon, raw_messages, strip_thinking, session_store
+            )
+            if enable_tools and messages:
+                last_user = next(
+                    (m["content"] for m in reversed(messages) if m["role"] == "user"), ""
+                )
+                tool_ctx = tools.build_tool_context(last_user)
+                if tool_ctx:
+                    if messages[0]["role"] == "system":
+                        messages[0]["content"] = (messages[0]["content"] + "\n\n" + tool_ctx).strip()
+                    else:
+                        messages.insert(0, {"role": "system", "content": tool_ctx, "has_image": False})
             command = {
                 "type": "generate",
                 "id": req_id,
@@ -470,6 +576,7 @@ def make_handler(daemon: OmniDaemonClient, web_root: Path):
                                 f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8")
                             )
                         is_truncated = bool(event.get("is_truncated", False))
+                        monitor.record_request(model_alias, event)
                         final_chunk = {
                             "id": req_id,
                             "object": "chat.completion.chunk",
@@ -544,6 +651,7 @@ def make_handler(daemon: OmniDaemonClient, web_root: Path):
                         else:
                             content_parts.append(text)
                     stats = event
+                    monitor.record_request(model_alias, event)
                 elif etype == "error":
                     self._send_json(500, {"error": {"message": event.get("message", "error")}})
                     return
@@ -737,12 +845,17 @@ def main() -> None:
 
     web_root = Path(__file__).resolve().parent / "web"
     daemon = OmniDaemonClient(args.daemon, args.config, args.model_name, args.cwd)
+    session_store = SessionStore()
+    monitor = HardwareMonitor()
+    catalog = ModelCatalog(daemon.project_root, MODEL_CONFIGS)
+    tools = ToolManager()
     print(f"[omni-server] Loading model from {args.config} ...", flush=True)
     daemon.start()
     print(f"[omni-server] Model ready: {daemon.model_info}", flush=True)
 
     server = ThreadingHTTPServer(
-        (args.host, args.port), make_handler(daemon, web_root)
+        (args.host, args.port),
+        make_handler(daemon, web_root, session_store, monitor, catalog, tools),
     )
     print(f"[omni-server] Web Chat UI:  http://{args.host}:{args.port}/", flush=True)
     print(f"[omni-server] OpenAI API:   http://{args.host}:{args.port}/v1/chat/completions", flush=True)

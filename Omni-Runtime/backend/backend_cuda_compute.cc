@@ -9,7 +9,13 @@
 
 #include "Omni-Runtime/backend/backend_cuda_utils.h"
 #include "Omni-Runtime/backend/runtime_path.h"
-#include "Omni-Runtime/kernels/cuda_compute_runtime.h"
+#include "Omni-Runtime/kernels/backends/cuda/cuda_dispatch.h"
+#include "Omni-Runtime/kernels/ops/linear/fp8_gemm_kernel/fp8_gemm_cuda_runtime.h"
+#include "Omni-Runtime/kernels/ops/linear/fp8_kernel/fp8_cuda_runtime.h"
+#include "Omni-Runtime/kernels/ops/linear/matmul_kernel/matmul_cuda_runtime.h"
+#include "Omni-Runtime/kernels/ops/linear/quantized_kernel/quantized_cuda_runtime.h"
+#include "Omni-Runtime/kernels/ops/norm/hyper_connection_kernel/hyper_connection_cuda_runtime.h"
+#include "Omni-Runtime/kernels/ops/ssm/delta_net_kernel/delta_net_cuda_runtime.h"
 #include "Omni-Runtime/utils/logger.h"
 
 namespace omni_runtime {
@@ -127,7 +133,7 @@ bool CudaBackend::Compute(const ScalarType type, const ComputeOperation &operati
   OMNI_RETURN_VAL_IF_LOG(!is_jit_initialized_, false, ERROR, "Compute backend is not initialized");
   const bool is_successful = DispatchScalarType(type, [&]<typename T>() {
     return std::visit(
-        [this, type](const auto &args) {
+        [this, type, &operation](const auto &args) {
           if constexpr (std::is_same_v<std::decay_t<decltype(args)>, Linear>) {
             OMNI_RETURN_VAL_IF_LOG(!args.bias.IsValid() &&
                                        (args.bias.data != nullptr || args.bias.offset_bytes != 0U ||
@@ -155,6 +161,10 @@ bool CudaBackend::Compute(const ScalarType type, const ComputeOperation &operati
             }
             return ParallelMatmul(type, args);
           } else if constexpr (std::is_same_v<std::decay_t<decltype(args)>, QuantizedLinear>) {
+            if (type == ScalarType::kBFloat16 && args.rows > 8 && args.weight_type == 8 &&
+                !args.activation_scales.IsValid() && args.inner % 32 == 0) {
+              return Q8BfloatMatmul(args);
+            }
             if (type == ScalarType::kFloat32 && args.rows > 8 && !args.is_packed_nvfp4 &&
                 ((args.weight_type == 40 && args.activation_scales.IsValid() &&
                   args.activation_block_size == 16) ||
@@ -169,12 +179,12 @@ bool CudaBackend::Compute(const ScalarType type, const ComputeOperation &operati
           } else if constexpr (std::is_same_v<std::decay_t<decltype(args)>, GatedDeltaNet>) {
             OMNI_RETURN_VAL_IF_LOG(args.is_chunked && type != ScalarType::kBFloat16, false, ERROR,
                                    "Chunked delta net requires BF16 storage");
-            if (args.is_chunked && args.token_count > 1) {
+            if (args.is_chunked && args.token_count > 8) {
               return ChunkDeltaNet(args);
             }
             return kernels::runtime::CudaOperator<T, GatedDeltaNet>::Launch(args);
           } else {
-            return kernels::runtime::CudaOperator<T, std::decay_t<decltype(args)>>::Launch(args);
+            return kernels::cuda_backend::CudaDispatcher::Dispatch(type, operation);
           }
         },
         operation);
@@ -254,6 +264,34 @@ public:
           }
         }
       }
+      if (type == ScalarType::kBFloat16 && index + 1U < operations.size()) {
+        if (const auto *const down = std::get_if<Linear>(&operations[index]);
+            down != nullptr && !down->bias.IsValid() && down->rows == 1 && down->inner % 8 == 0 &&
+            reinterpret_cast<uintptr_t>(CudaAddress<const void>(down->input)) % 16U == 0U &&
+            reinterpret_cast<uintptr_t>(CudaAddress<const void>(down->weight)) % 16U == 0U) {
+          if (const auto *const silu =
+                  std::get_if<HyperConnectionSiluScale>(&operations[index + 1U]);
+              silu != nullptr && is_same_view(down->output, silu->input) &&
+              silu->element_count == static_cast<uint64_t>(down->columns)) {
+            *consumed = 2U;
+            return DispatchScalarType(type, [&]<typename T>() {
+              return kernels::runtime::CudaOperator<T, HyperConnectionSiluScale>::
+                  LaunchFusedDownSilu(*down, *silu);
+            });
+          }
+          if (const auto *const mix =
+                  std::get_if<HyperConnectionMixReduce>(&operations[index + 1U]);
+              mix != nullptr && mix->token_count == 1 &&
+              is_same_view(down->output, mix->weights) &&
+              down->columns == mix->hc_count * mix->hidden_size) {
+            *consumed = 2U;
+            return DispatchScalarType(type, [&]<typename T>() {
+              return kernels::runtime::CudaOperator<T, HyperConnectionMixReduce>::
+                  LaunchFusedUpMixReduce(*down, *mix);
+            });
+          }
+        }
+      }
       if (index + 2U >= operations.size()) {
         return true;
       }
@@ -270,6 +308,27 @@ public:
             is_same_view(gate->input, up->input) && is_same_view(gate->output, swiglu->gate) &&
             is_same_view(up->output, swiglu->up) &&
             swiglu->element_count == static_cast<uint64_t>(gate->rows) * gate->columns &&
+            reinterpret_cast<uintptr_t>(CudaAddress<const void>(gate->input)) % 16U == 0U &&
+            reinterpret_cast<uintptr_t>(CudaAddress<const void>(gate->weight)) % 16U == 0U &&
+            reinterpret_cast<uintptr_t>(CudaAddress<const void>(up->weight)) % 16U == 0U) {
+          *consumed = 3U;
+          return DispatchScalarType(type, [&]<typename T>() {
+            return kernels::runtime::LinearMatmulKernelRuntime<T>::LaunchFusedGateUpSwiGlu(
+                *gate, *up, *swiglu);
+          });
+        }
+      }
+      if (type == ScalarType::kBFloat16 && index + 2U < operations.size()) {
+        const auto *const gate = std::get_if<Linear>(&operations[index]);
+        const auto *const up = std::get_if<Linear>(&operations[index + 1U]);
+        const auto *const swiglu = std::get_if<SwiGLU>(&operations[index + 2U]);
+        if (gate != nullptr && up != nullptr && swiglu != nullptr && !gate->bias.IsValid() &&
+            !up->bias.IsValid() && !swiglu->is_ggml_silu && !swiglu->is_float_gate &&
+            gate->rows <= 8 && gate->rows == up->rows && gate->inner == up->inner &&
+            gate->columns == up->columns && is_same_view(gate->input, up->input) &&
+            is_same_view(gate->output, swiglu->gate) && is_same_view(up->output, swiglu->up) &&
+            swiglu->element_count == static_cast<uint64_t>(gate->rows) * gate->columns &&
+            gate->inner % 8 == 0 &&
             reinterpret_cast<uintptr_t>(CudaAddress<const void>(gate->input)) % 16U == 0U &&
             reinterpret_cast<uintptr_t>(CudaAddress<const void>(gate->weight)) % 16U == 0U &&
             reinterpret_cast<uintptr_t>(CudaAddress<const void>(up->weight)) % 16U == 0U) {
@@ -883,7 +942,7 @@ bool CudaBackend::ChunkDeltaNet(const GatedDeltaNet &operation) {
                                            const uint32_t threads, const Args &...args) {
     return kernels::runtime::CudaKernelRuntime::CompileAndLaunch(
         name, kernels::runtime::CudaKernelRuntime::MakeKernelSource<__nv_bfloat16>(
-                  "kernels/delta_net_kernel/delta_net_kernel.cuh",
+                  "kernels/ops/ssm/delta_net_kernel/delta_net_kernel.cuh",
                   "omni_runtime::kernels::delta_net_kernel::" + name),
         {.grid_dim = grid, .block_dim = {threads, 1U, 1U}, .shared_memory_bytes = 0}, args...);
   };
@@ -975,6 +1034,60 @@ bool CudaBackend::ChunkDeltaNet(const GatedDeltaNet &operation) {
   return is_successful;
 }
 
+bool CudaBackend::Q8BfloatMatmul(const QuantizedLinear &operation) {
+  OMNI_RETURN_VAL_IF_LOG(!kernels::runtime::ValidateQuantized(operation, sizeof(uint16_t)), false,
+                         ERROR, "Invalid Q8_0 BF16 prefill multiplication");
+  const std::lock_guard<std::mutex> lock(compute_mutex_);
+  const uint64_t weight_count = static_cast<uint64_t>(operation.columns) * operation.inner;
+  const uint64_t total_blocks = weight_count / 32ULL;
+  const std::array<uint64_t, 2U> key = {0ULL, weight_count};
+  auto iterator = quantized_workspaces_.find(key);
+  if (iterator == quantized_workspaces_.end()) {
+    OMNI_RETURN_VAL_IF_LOG(
+        kernel::jit::JitRuntime::stream() != nullptr && !kernel::jit::JitRuntime::is_preparing(),
+        false, ERROR, "Q8_0 BF16 dequant workspace must be prepared before capture");
+    auto workspace = std::make_unique<MatmulWorkspace>();
+    OMNI_RETURN_VAL_IF(!Allocate(MemoryKind::kDevice, weight_count * sizeof(uint16_t),
+                                 &workspace->buffers[1]),
+                       false);
+    iterator = quantized_workspaces_.emplace(key, std::move(workspace)).first;
+  }
+  void *const bf16_weight = iterator->second->buffers[1].data;
+  OMNI_RETURN_VAL_IF(
+      !kernels::runtime::CudaKernelRuntime::CompileAndLaunch(
+          "gguf_dequant_q8_to_bf16",
+          kernels::runtime::CudaKernelRuntime::MakeKernelSource<BFloat16>(
+              "kernels/ops/linear/quantized_kernel/quantized_kernel.cuh",
+              "omni_runtime::kernels::quantized_kernel::DequantQ8ToBf16Impl"),
+          {.grid_dim = {static_cast<uint32_t>((total_blocks + 7ULL) / 8ULL), 1U, 1U},
+           .block_dim = {256U, 1U, 1U},
+           .shared_memory_bytes = 0},
+          CudaAddress<const uint8_t>(operation.weight), total_blocks, bf16_weight),
+      false);
+  if (kernel::jit::JitRuntime::is_preparing()) {
+    return true;
+  }
+  const float alpha = operation.weight_scale;
+  const float beta = 0.0F;
+  OMNI_RETURN_VAL_IF_LOG(
+      cublasSetStream(blas_handle_, NativeStream(kernel::jit::JitRuntime::stream())) !=
+              CUBLAS_STATUS_SUCCESS ||
+          cublasSetWorkspace(blas_handle_, linear_workspace_.data, linear_workspace_.size_bytes) !=
+              CUBLAS_STATUS_SUCCESS,
+      false, ERROR, "Failed to configure Q8_0 BF16 BLAS");
+  const cublasStatus_t status = cublasGemmEx(
+      blas_handle_, CUBLAS_OP_T, CUBLAS_OP_N, operation.columns, operation.rows, operation.inner,
+      &alpha, bf16_weight, CUDA_R_16BF, operation.inner, CudaAddress<const void>(operation.input),
+      CUDA_R_16BF, operation.inner, &beta, CudaAddress<void>(operation.output), CUDA_R_16BF,
+      operation.columns, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+  const cublasStatus_t reset_status = cublasSetStream(blas_handle_, nullptr);
+  OMNI_RETURN_VAL_IF_LOG(status != CUBLAS_STATUS_SUCCESS, false, ERROR,
+                         "Q8_0 BF16 BLAS multiplication failed: " << static_cast<int>(status));
+  OMNI_RETURN_VAL_IF_LOG(reset_status != CUBLAS_STATUS_SUCCESS, false, ERROR,
+                         "Failed to restore default BLAS stream");
+  return true;
+}
+
 bool CudaBackend::QuantizedMatmul(const QuantizedLinear &operation) {
   OMNI_RETURN_VAL_IF_LOG(!kernels::runtime::ValidateQuantized(operation, sizeof(float)), false,
                          ERROR, "Invalid mixed-storage linear multiplication");
@@ -1003,7 +1116,7 @@ bool CudaBackend::QuantizedMatmul(const QuantizedLinear &operation) {
   OMNI_RETURN_VAL_IF(!kernels::runtime::CudaKernelRuntime::CompileAndLaunch(
                          "gguf_prepare_bfloat",
                          kernels::runtime::CudaKernelRuntime::MakeKernelSource<float>(
-                             "kernels/quantized_kernel/quantized_kernel.cuh",
+                             "kernels/ops/linear/quantized_kernel/quantized_kernel.cuh",
                              "omni_runtime::kernels::quantized_kernel::PrepareBfloatImpl"),
                          {.grid_dim = {static_cast<uint32_t>((count + 255U) / 256U), 1U, 1U},
                           .block_dim = {256U, 1U, 1U},
@@ -1043,7 +1156,7 @@ bool CudaBackend::QuantizedMatmul(const QuantizedLinear &operation) {
   return kernels::runtime::CudaKernelRuntime::CompileAndLaunch(
       "gguf_scale_rows",
       kernels::runtime::CudaKernelRuntime::MakeKernelSource<float>(
-          "kernels/quantized_kernel/quantized_kernel.cuh",
+          "kernels/ops/linear/quantized_kernel/quantized_kernel.cuh",
           "omni_runtime::kernels::quantized_kernel::ScaleRowsImpl"),
       {.grid_dim = {static_cast<uint32_t>((output_count + 255U) / 256U), 1U, 1U},
        .block_dim = {256U, 1U, 1U},
@@ -1068,11 +1181,12 @@ bool CudaBackend::LinearMatmul(const ScalarType type, const DeviceView &input_vi
                              (type != ScalarType::kFloat32 && type != ScalarType::kFloat16 &&
                               type != ScalarType::kBFloat16),
                          false, ERROR, "Invalid BLAS linear multiplication inputs");
-  const bool is_small_verify_fp16 =
-      rows > 1 && rows <= 8 && type == ScalarType::kFloat16 && inner % 8 == 0 &&
+  const bool is_small_verify_16bit =
+      rows > 1 && rows <= 8 &&
+      (type == ScalarType::kFloat16 || type == ScalarType::kBFloat16) && inner % 8 == 0 &&
       reinterpret_cast<uintptr_t>(input) % 16U == 0U &&
       reinterpret_cast<uintptr_t>(weight) % 16U == 0U;
-  if ((rows == 1 && type != ScalarType::kBFloat16) || is_small_verify_fp16) {
+  if (rows == 1 || is_small_verify_16bit) {
     return DispatchScalarType(type, [&]<typename T>() {
       return kernels::runtime::LinearMatmulKernelRuntime<T>::CompileAndLaunch("backend_gemv",
                                                                               {.options = {},
@@ -1179,7 +1293,7 @@ bool CudaBackend::BiasedLinear(const ScalarType type, const Linear &operation) {
     return kernels::runtime::CudaKernelRuntime::CompileAndLaunch(
         "linear_convert_output",
         kernels::runtime::CudaKernelRuntime::MakeKernelSource<T>(
-            "kernels/matmul_kernel/matmul_kernel.cuh",
+            "kernels/ops/linear/matmul_kernel/matmul_kernel.cuh",
             "omni_runtime::kernels::matmul_kernel::LinearConvertOutputImpl"),
         {.grid_dim = {static_cast<uint32_t>((count + 255U) / 256U), 1U, 1U},
          .block_dim = {256U, 1U, 1U},

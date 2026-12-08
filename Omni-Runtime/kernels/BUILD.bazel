@@ -1,5 +1,190 @@
 package(default_visibility = ["//visibility:public"])
 
+# ---------------------------------------------------------------------------
+# Backend Conditional Compilation Settings
+# ---------------------------------------------------------------------------
+config_setting(
+    name = "disable_cuda",
+    define_values = {"enable_cuda": "false"},
+)
+
+OP_FAMILIES = [
+    "attention",
+    "linear",
+    "moe",
+    "norm",
+    "ssm",
+    "speculative",
+    "elementwise",
+    "position",
+    "memory",
+    "vision",
+]
+
+# ---------------------------------------------------------------------------
+# Layer 1: Backend-Agnostic Kernel Library API (zero CUDA/OpenCL dependency)
+# ---------------------------------------------------------------------------
+cc_library(
+    name = "kernel_api",
+    srcs = [
+        "api/kernel_registry.cc",
+        "api/kernel_workspace.cc",
+    ],
+    hdrs = [
+        "api/kernel_define.h",
+        "api/kernel_registry.h",
+        "api/kernel_workspace.h",
+        "common/cpu/reference_ops.h",
+    ],
+    includes = [".."],
+    copts = ["-std=c++20"],
+    deps = [
+        "//Omni-Runtime/backend:device_define",
+        "//Omni-Runtime/utils:utils",
+    ],
+)
+
+cc_test(
+    name = "kernel_api_test",
+    srcs = ["api/kernel_api_test.cc"],
+    copts = ["-std=c++20"],
+    deps = [
+        ":kernel_api",
+        "@googletest//:gtest_main",
+    ],
+)
+
+# ---------------------------------------------------------------------------
+# Layer 2: Common Micro-Kernel Primitives & Backend Workspaces
+# ---------------------------------------------------------------------------
+filegroup(
+    name = "kernels_common",
+    srcs = glob(["common/**/*"]),
+)
+
+filegroup(
+    name = "kernel_sources",
+    srcs = [
+        ":kernels_common",
+    ] + [
+        "//Omni-Runtime/kernels/ops/{}:sources".format(fam)
+        for fam in OP_FAMILIES
+    ],
+)
+
+cc_library(
+    name = "cuda_workspace",
+    srcs = ["api/cuda_workspace.cc"],
+    includes = [".."],
+    copts = ["-std=c++20"],
+    deps = [
+        ":kernel_api",
+        "//Omni-Runtime/utils:utils",
+        "@local_cuda//:cuda",
+    ],
+)
+
+# ---------------------------------------------------------------------------
+# Layer 3: Independent Multi-Backend Runtime Dispatchers
+# ---------------------------------------------------------------------------
+# Pure OpenCL dispatcher: ZERO @local_cuda dependency!
+cc_library(
+    name = "opencl_dispatcher",
+    srcs = [
+        "backends/opencl/opencl_dispatch.cc",
+        "backends/opencl/register_attention_linear.cc",
+        "backends/opencl/register_misc.cc",
+        "backends/opencl/register_moe_norm_ssm.cc",
+        "backends/opencl/register_speculative.cc",
+    ],
+    hdrs = [
+        "backends/opencl/opencl_dispatch.h",
+        "backends/opencl/opencl_kernel_runtime.h",
+        "backends/opencl/opencl_register_helper.h",
+    ] + [
+        "//Omni-Runtime/kernels/ops/{}:opencl_headers".format(fam)
+        for fam in OP_FAMILIES
+    ],
+    data = [":kernel_sources"],
+    includes = [".."],
+    copts = ["-std=c++20", "-DOMNI_KERNELS_NO_CUDA"],
+    deps = [
+        ":kernel_api",
+        "//Omni-Runtime/backend:compute_define",
+        "//Omni-Runtime/backend:opencl_operator_helpers",
+        "//Omni-Runtime/utils:utils",
+    ],
+)
+
+# CUDA dispatcher: 7 per-family .cc registration units compiled in parallel!
+cc_library(
+    name = "cuda_dispatcher",
+    srcs = [
+        "backends/cuda/cuda_dispatch.cc",
+        "backends/cuda/register_attention.cc",
+        "backends/cuda/register_linear.cc",
+        "backends/cuda/register_misc.cc",
+        "backends/cuda/register_moe.cc",
+        "backends/cuda/register_norm.cc",
+        "backends/cuda/register_speculative.cc",
+        "backends/cuda/register_ssm.cc",
+    ],
+    hdrs = [
+        "backends/cuda/cuda_dispatch.h",
+        "backends/cuda/cuda_kernel_runtime.h",
+        "backends/cuda/cuda_register_helper.h",
+    ] + [
+        "//Omni-Runtime/kernels/ops/{}:cuda_headers".format(fam)
+        for fam in OP_FAMILIES
+    ],
+    data = [":kernel_sources"],
+    includes = [".."],
+    copts = ["-std=c++20"],
+    deps = [
+        ":cuda_workspace",
+        ":kernel_api",
+        "//Omni-Runtime/backend:compute_define",
+        "//Omni-Runtime/backend:operator_helpers",
+        "//Omni-Runtime/kernel:kernel",
+        "//Omni-Runtime/utils:utils",
+    ],
+)
+
+# ---------------------------------------------------------------------------
+# Layer 4: Unified Multi-Backend Kernel Library & Compatibility Test Suite
+# ---------------------------------------------------------------------------
+cc_library(
+    name = "kernels",
+    hdrs = [
+        "kernel_runtime.h",
+        "cuda_compute_runtime.h",
+        "opencl_compute_runtime.h",
+        "common/cuda/kernel_type_utils.h",
+    ] + [
+        "//Omni-Runtime/kernels/ops/{}:headers".format(fam)
+        for fam in OP_FAMILIES
+    ],
+    data = [":kernel_sources"],
+    includes = [".."],
+    copts = ["-std=c++20"] + select({
+        ":disable_cuda": ["-DOMNI_KERNELS_NO_CUDA"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":kernel_api",
+        ":opencl_dispatcher",
+        "//Omni-Runtime/backend:compute_define",
+    ] + select({
+        ":disable_cuda": [],
+        "//conditions:default": [
+            ":cuda_dispatcher",
+            ":cuda_workspace",
+            "//Omni-Runtime/backend:operator_helpers",
+            "//Omni-Runtime/kernel:kernel",
+        ],
+    }),
+)
+
 cc_library(
     name = "kernel_test_utils",
     srcs = ["kernel_test_utils.cc", "backend_test_utils.cc"],
@@ -20,43 +205,16 @@ cc_library(
 
 cc_test(
     name = "kernels_tests",
-    srcs = glob(["**/*_test.cc"]),
+    srcs = [
+        "//Omni-Runtime/kernels/ops/{}:test_srcs".format(fam)
+        for fam in OP_FAMILIES
+    ],
     copts = ["-std=c++20"],
-    data = glob([
-        "**/*.cuh",
-        "**/*.cl",
-        "*/*.h",
-    ]),
+    data = [":kernel_sources"],
     deps = [
         ":kernels",
         ":kernel_test_utils",
         "@googletest//:gtest_main",
         "@local_cuda//:cuda_runtime",
-    ],
-)
-
-filegroup(
-    name = "kernel_sources",
-    srcs = glob([
-        "**/*.cuh",
-        "**/*.cl",
-        "*/*.h",
-    ]),
-)
-
-cc_library(
-    name = "kernels",
-    hdrs = [
-        "kernel_runtime.h",
-        "cuda_compute_runtime.h",
-        "opencl_compute_runtime.h",
-    ] + glob(["*/*.h"]),
-    data = glob(["**/*.cuh", "**/*.cl", "*/*.h"]),
-    includes = [".."],
-    copts = ["-std=c++20"],
-    deps = [
-        "//Omni-Runtime/kernel:kernel",
-        "//Omni-Runtime/backend:compute_define",
-        "//Omni-Runtime/backend:operator_helpers",
     ],
 )

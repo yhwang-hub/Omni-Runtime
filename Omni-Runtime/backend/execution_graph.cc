@@ -246,6 +246,42 @@ private:
             OMNI_COLLECT_VIEW(cand_vals_scratch)
             OMNI_COLLECT_VIEW(head_weight)
             OMNI_COLLECT_VIEW(write_weight)
+            OMNI_COLLECT_VIEW(normed)
+            OMNI_COLLECT_VIEW(weights)
+            OMNI_COLLECT_VIEW(block_output)
+            OMNI_COLLECT_VIEW(inject)
+            OMNI_COLLECT_VIEW(token_ids)
+            OMNI_COLLECT_VIEW(history)
+            OMNI_COLLECT_VIEW(multipliers)
+            OMNI_COLLECT_VIEW(offsets)
+            OMNI_COLLECT_VIEW(vocab_sizes)
+            OMNI_COLLECT_VIEW(table)
+            OMNI_COLLECT_VIEW(hidden_state)
+            OMNI_COLLECT_VIEW(expert_ids)
+            OMNI_COLLECT_VIEW(expert_weights)
+            OMNI_COLLECT_VIEW(gate_weight)
+            OMNI_COLLECT_VIEW(gate_scales)
+            OMNI_COLLECT_VIEW(up_weight)
+            OMNI_COLLECT_VIEW(up_scales)
+            OMNI_COLLECT_VIEW(down_weight)
+            OMNI_COLLECT_VIEW(down_scales)
+            OMNI_COLLECT_VIEW(intermediate)
+            OMNI_COLLECT_VIEW(routed_output)
+            OMNI_COLLECT_VIEW(shared_output)
+            OMNI_COLLECT_VIEW(gate_logit)
+            OMNI_COLLECT_VIEW(index_qk)
+            OMNI_COLLECT_VIEW(q_norm_weight)
+            OMNI_COLLECT_VIEW(k_norm_weight)
+            OMNI_COLLECT_VIEW(pending_keys)
+            OMNI_COLLECT_VIEW(pending_positions)
+            OMNI_COLLECT_VIEW(compressed_k_cache)
+            OMNI_COLLECT_VIEW(index_q_output)
+            OMNI_COLLECT_VIEW(index_q)
+            OMNI_COLLECT_VIEW(coeff)
+            OMNI_COLLECT_VIEW(base_kernel)
+            OMNI_COLLECT_VIEW(hidden_proj)
+            OMNI_COLLECT_VIEW(pred_codebook)
+            OMNI_COLLECT_VIEW(succ_codebook)
 #undef OMNI_COLLECT_VIEW
 #define OMNI_COLLECT_WRITE(field)                                                                  \
   if constexpr (requires { args.field; }) {                                                        \
@@ -260,6 +296,34 @@ private:
             OMNI_COLLECT_WRITE(destination)
             OMNI_COLLECT_WRITE(rms_output)
             OMNI_COLLECT_WRITE(denom_output)
+            OMNI_COLLECT_WRITE(hidden_state)
+            OMNI_COLLECT_WRITE(index_q_output)
+            if constexpr (std::is_same_v<Operation, PleNgramLookup>) {
+              OMNI_COLLECT_WRITE(history)
+            }
+            if constexpr (std::is_same_v<Operation, DilatedCausalConv1dAdd>) {
+              OMNI_COLLECT_WRITE(state)
+            }
+            if constexpr (std::is_same_v<Operation, MoeTopkRouter>) {
+              OMNI_COLLECT_WRITE(expert_ids)
+              OMNI_COLLECT_WRITE(expert_weights)
+            }
+            if constexpr (std::is_same_v<Operation, MoeNvfp4Ffn>) {
+              OMNI_COLLECT_WRITE(intermediate)
+            }
+            if constexpr (std::is_same_v<Operation, QsaSparseAttention>) {
+              OMNI_COLLECT_WRITE(decode_partials)
+            }
+            if constexpr (std::is_same_v<Operation, DFlash2CandidateSelect>) {
+              OMNI_COLLECT_WRITE(chunk_max_scratch)
+              OMNI_COLLECT_WRITE(cand_ids_scratch)
+              OMNI_COLLECT_WRITE(cand_vals_scratch)
+            }
+            if constexpr (std::is_same_v<Operation, QsaIndexCompress>) {
+              OMNI_COLLECT_WRITE(pending_keys)
+              OMNI_COLLECT_WRITE(pending_positions)
+              OMNI_COLLECT_WRITE(compressed_k_cache)
+            }
             if constexpr (std::is_same_v<Operation, QuantizeActivation>) {
               OMNI_COLLECT_WRITE(scales)
             }

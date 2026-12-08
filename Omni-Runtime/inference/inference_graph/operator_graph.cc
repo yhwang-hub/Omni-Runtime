@@ -52,7 +52,20 @@ const std::unordered_map<std::string, backend::ComputeOperation> &Operations() {
       {"MultiHeadAttention", backend::MultiHeadAttention{}},
       {"PatchEmbedding", backend::PatchEmbedding{}},
       {"PatchMerge", backend::PatchMerge{}},
-      {"DSpineTapCopy", backend::DSpineTapCopy{}}};
+      {"DSpineTapCopy", backend::DSpineTapCopy{}},
+      {"HyperConnectionExpand", backend::HyperConnectionExpand{}},
+      {"GroupedRmsNorm", backend::GroupedRmsNorm{}},
+      {"HyperConnectionSiluScale", backend::HyperConnectionSiluScale{}},
+      {"HyperConnectionMixReduce", backend::HyperConnectionMixReduce{}},
+      {"HyperConnectionCombine", backend::HyperConnectionCombine{}},
+      {"PleNgramLookup", backend::PleNgramLookup{}},
+      {"PleGateValue", backend::PleGateValue{}},
+      {"DilatedCausalConv1dAdd", backend::DilatedCausalConv1dAdd{}},
+      {"MoeTopkRouter", backend::MoeTopkRouter{}},
+      {"MoeNvfp4Ffn", backend::MoeNvfp4Ffn{}},
+      {"SharedExpertGateAdd", backend::SharedExpertGateAdd{}},
+      {"QsaIndexCompress", backend::QsaIndexCompress{}},
+      {"QsaSparseAttention", backend::QsaSparseAttention{}}};
   return operations;
 }
 
@@ -194,6 +207,53 @@ bool VisitFields(Operation *const operation, const Visitor &visitor) {
   OMNI_VISIT_FIELD(is_fp16_projection)
   OMNI_VISIT_FIELD(tap_index)
   OMNI_VISIT_FIELD(tap_count)
+  OMNI_VISIT_FIELD(hc_count)
+  OMNI_VISIT_FIELD(scale_factor)
+  OMNI_VISIT_FIELD(groups)
+  OMNI_VISIT_FIELD(group_size)
+  OMNI_VISIT_FIELD(normed)
+  OMNI_VISIT_FIELD(weights)
+  OMNI_VISIT_FIELD(block_output)
+  OMNI_VISIT_FIELD(inject)
+  OMNI_VISIT_FIELD(token_ids)
+  OMNI_VISIT_FIELD(history)
+  OMNI_VISIT_FIELD(multipliers)
+  OMNI_VISIT_FIELD(offsets)
+  OMNI_VISIT_FIELD(vocab_sizes)
+  OMNI_VISIT_FIELD(table)
+  OMNI_VISIT_FIELD(ngram_size)
+  OMNI_VISIT_FIELD(heads_per_ngram)
+  OMNI_VISIT_FIELD(eos_token_id)
+  OMNI_VISIT_FIELD(vocab_rows)
+  OMNI_VISIT_FIELD(dilation)
+  OMNI_VISIT_FIELD(hidden_state)
+  OMNI_VISIT_FIELD(expert_count)
+  OMNI_VISIT_FIELD(top_k)
+  OMNI_VISIT_FIELD(is_renormalize)
+  OMNI_VISIT_FIELD(expert_ids)
+  OMNI_VISIT_FIELD(expert_weights)
+  OMNI_VISIT_FIELD(gate_weight)
+  OMNI_VISIT_FIELD(gate_scales)
+  OMNI_VISIT_FIELD(up_weight)
+  OMNI_VISIT_FIELD(up_scales)
+  OMNI_VISIT_FIELD(down_weight)
+  OMNI_VISIT_FIELD(down_scales)
+  OMNI_VISIT_FIELD(intermediate)
+  OMNI_VISIT_FIELD(routed_output)
+  OMNI_VISIT_FIELD(shared_output)
+  OMNI_VISIT_FIELD(gate_logit)
+  OMNI_VISIT_FIELD(index_qk)
+  OMNI_VISIT_FIELD(q_norm_weight)
+  OMNI_VISIT_FIELD(k_norm_weight)
+  OMNI_VISIT_FIELD(pending_keys)
+  OMNI_VISIT_FIELD(pending_positions)
+  OMNI_VISIT_FIELD(compressed_k_cache)
+  OMNI_VISIT_FIELD(index_n_heads)
+  OMNI_VISIT_FIELD(index_head_dim)
+  OMNI_VISIT_FIELD(compress_ratio)
+  OMNI_VISIT_FIELD(index_q_output)
+  OMNI_VISIT_FIELD(index_q)
+  OMNI_VISIT_FIELD(indexer_budget)
 #undef OMNI_VISIT_FIELD
   return true;
 }

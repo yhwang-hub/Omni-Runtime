@@ -24,6 +24,7 @@ cc_library(
         ":registry",
         "//Omni-Runtime/models/qwen3_vl:qwen3_vl",
         "//Omni-Runtime/models/qwen3_5:qwen3_5",
+        "//Omni-Runtime/models/qwen4:qwen4",
         "//Omni-Runtime/utils:utils",
     ],
 )

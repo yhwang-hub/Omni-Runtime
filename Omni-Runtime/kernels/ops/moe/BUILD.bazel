@@ -1,0 +1,42 @@
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "headers",
+    srcs = glob(["**/*.h"]),
+)
+
+filegroup(
+    name = "cuda_headers",
+    srcs = glob(["**/*.h"], exclude = ["**/*_opencl_runtime.h"], allow_empty = True),
+)
+
+filegroup(
+    name = "opencl_headers",
+    srcs = glob(["**/*.h"], exclude = ["**/*_cuda_runtime.h", "**/mma_attention_runtime.h"], allow_empty = True),
+)
+
+filegroup(
+    name = "sources",
+    srcs = glob(["**/*.cuh", "**/*.cl", "**/*.h"]),
+)
+
+filegroup(
+    name = "test_srcs",
+    srcs = glob(["**/*_test.cc"], allow_empty = True),
+)
+
+cc_test(
+    name = "moe_test",
+    srcs = glob(["**/*_test.cc"]),
+    copts = ["-std=c++20"],
+    data = [
+        ":sources",
+        "//Omni-Runtime/kernels:kernel_sources",
+    ],
+    deps = [
+        "//Omni-Runtime/kernels:kernels",
+        "//Omni-Runtime/kernels:kernel_test_utils",
+        "@googletest//:gtest_main",
+        "@local_cuda//:cuda_runtime",
+    ],
+)

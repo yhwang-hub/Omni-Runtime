@@ -80,6 +80,30 @@ cc_test(
 )
 
 cc_test(
+    name = "qwen4_35B_A3B_nvfp4_inference_test",
+    srcs = ["qwen4_35B_A3B_nvfp4_inference_test.cc"],
+    copts = ["-std=c++20"],
+    deps = [
+        ":inference_eval",
+        "@qwen_fp8_blas//:cublas",
+        "//Omni-Runtime/inference:engine",
+        "//Omni-Runtime/models/qwen4:qwen4",
+        "@googletest//:gtest_main",
+    ],
+    data = [
+        "//Omni-Runtime/inference/conf:qwen4-35b-A3B-nvfp4.conf",
+        "//Omni-Runtime/models/qwen4:graphs",
+        "//Omni-Runtime/kernels:kernel_sources",
+        "//model/qwen4-35b-A3B-nvfp4:models",
+        "//model/Qwen4-35B-A3B-Dflash2:models",
+        "//test/inference:demo.jpeg",
+        "//test/inference:qwen3_8_27b_llama.txt",
+    ],
+    tags = ["exclusive", "model_inference"],
+    timeout = "long",
+)
+
+cc_test(
     name = "multi_turn_inference_test",
     srcs = ["multi_turn_inference_test.cc"],
     copts = ["-std=c++20"],

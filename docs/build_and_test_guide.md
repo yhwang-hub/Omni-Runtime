@@ -8,6 +8,8 @@
 [Decode 性能优化、投机解码与评估体系重构技术文档](decode_optimization_and_speculative_decoding.md)。
 多轮对话状态复用（KV/GDN/DSpine/ViT Prefix Cache）与 Web/CLI/OpenAI 聊天应用架构见
 [多轮对话状态复用与聊天应用技术文档](multi_turn_and_chat_app.md)。
+多后端算子库分层架构（`kernels/api`、`KernelWorkspaceArena`、`KernelRegistry`、`cuda_primitives.cuh`）见
+[多后端算子库架构设计](kernels_architecture.md)。
 
 当前调用链为 `InferenceEngine → Model::Load/CreateExecutor → ModelExecutor`，
 processor/runner 通过组合复用。旧 Pipeline API、兼容头和量化模型代码目录已删除；

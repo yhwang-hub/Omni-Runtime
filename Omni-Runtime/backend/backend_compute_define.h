@@ -567,6 +567,199 @@ struct DSpineBuildTg final {
   bool is_soa_head = false;
 };
 
+struct HyperConnectionExpand final {
+  DeviceView input;
+  int32_t token_count;
+  int32_t hc_count;
+  int32_t hidden_size;
+  DeviceView output;
+};
+
+struct GroupedRmsNorm final {
+  DeviceView input;
+  DeviceView weight;
+  int32_t rows;
+  int32_t groups;
+  int32_t group_size;
+  float epsilon;
+  DeviceView output;
+};
+
+struct HyperConnectionSiluScale final {
+  DeviceView input;
+  uint64_t element_count;
+  float scale_factor;
+  DeviceView output;
+};
+
+struct HyperConnectionMixReduce final {
+  DeviceView normed;
+  DeviceView weights;
+  int32_t token_count;
+  int32_t hc_count;
+  int32_t hidden_size;
+  DeviceView output;
+};
+
+struct HyperConnectionCombine final {
+  DeviceView residual;
+  DeviceView block_output;
+  DeviceView inject;
+  int32_t token_count;
+  int32_t hc_count;
+  int32_t hidden_size;
+  DeviceView output;
+};
+
+struct PleNgramLookup final {
+  DeviceView token_ids;
+  DeviceView history;
+  DeviceView multipliers;
+  DeviceView offsets;
+  DeviceView vocab_sizes;
+  DeviceView table;
+  DeviceView weight_scale;
+  int32_t token_count;
+  int32_t ngram_size;
+  int32_t heads_per_ngram;
+  int32_t head_dim;
+  int32_t eos_token_id;
+  uint64_t vocab_rows;
+  DeviceView output;
+};
+
+struct PleGateValue final {
+  DeviceView key;
+  DeviceView query;
+  DeviceView value;
+  int32_t token_count;
+  int32_t hc_count;
+  int32_t hidden_size;
+  DeviceView output;
+};
+
+struct DilatedCausalConv1dAdd final {
+  DeviceView input;
+  DeviceView residual;
+  DeviceView weight;
+  DeviceView state;
+  int32_t token_count;
+  int32_t channels;
+  int32_t kernel_size;
+  int32_t dilation;
+  DeviceView hidden_state;
+};
+
+struct MoeTopkRouter final {
+  DeviceView logits;
+  int32_t token_count;
+  int32_t expert_count;
+  int32_t top_k;
+  bool is_renormalize = true;
+  DeviceView expert_ids;
+  DeviceView expert_weights;
+};
+
+struct MoeNvfp4Ffn final {
+  DeviceView input;
+  DeviceView expert_ids;
+  DeviceView expert_weights;
+  DeviceView gate_weight;
+  DeviceView gate_scales;
+  DeviceView up_weight;
+  DeviceView up_scales;
+  DeviceView down_weight;
+  DeviceView down_scales;
+  DeviceView intermediate;
+  int32_t token_count;
+  int32_t expert_count;
+  int32_t top_k;
+  int32_t hidden_size;
+  int32_t intermediate_size;
+  DeviceView output;
+};
+
+struct SharedExpertGateAdd final {
+  DeviceView routed_output;
+  DeviceView shared_output;
+  DeviceView gate_logit;
+  int32_t token_count;
+  int32_t hidden_size;
+  DeviceView output;
+};
+
+struct QsaIndexCompress final {
+  DeviceView index_qk;
+  DeviceView position_ids;
+  DeviceView q_norm_weight;
+  DeviceView k_norm_weight;
+  DeviceView pending_keys;
+  DeviceView pending_positions;
+  DeviceView compressed_k_cache;
+  DeviceView cache_position;
+  int32_t token_count;
+  int32_t start_position;
+  int32_t index_n_heads;
+  int32_t index_head_dim;
+  int32_t compress_ratio;
+  int32_t rotary_dim;
+  int32_t temporal_section;
+  int32_t height_section;
+  int32_t width_section;
+  float frequency_base;
+  float epsilon;
+  int32_t cache_capacity;
+  DeviceView index_q_output;
+};
+
+struct QsaSparseAttention final {
+  DeviceView query;
+  DeviceView index_q;
+  DeviceView key_cache;
+  DeviceView value_cache;
+  DeviceView compressed_k_cache;
+  DeviceView cache_position;
+  DeviceView decode_partials;
+  int32_t query_token_count;
+  int32_t query_head_count;
+  int32_t key_value_head_count;
+  int32_t cached_token_count;
+  int32_t start_position;
+  int32_t head_dim;
+  int32_t index_n_heads;
+  int32_t index_head_dim;
+  int32_t indexer_budget;
+  int32_t compress_ratio;
+  DeviceView output;
+};
+
+struct DFlashGroupedConv final {
+  DeviceView input;
+  DeviceView coeff;
+  DeviceView base_kernel;
+  int32_t block_size;
+  int32_t hidden_size;
+  int32_t group_size;
+  int32_t taps;
+  int32_t side;
+  DeviceView output;
+};
+
+struct DFlash2CandidateSelect final {
+  DeviceView logits;
+  DeviceView hidden_proj;
+  DeviceView pred_codebook;
+  DeviceView succ_codebook;
+  DeviceView anchor_token;
+  DeviceView chunk_max_scratch;
+  DeviceView cand_ids_scratch;
+  DeviceView cand_vals_scratch;
+  DeviceView output;
+  int32_t block_size;
+  int32_t vocab_size;
+  int32_t rank;
+};
+
 using ComputeOperation =
     std::variant<Embedding, RmsNorm, LayerNorm, MultiAxisRope, StoreKvCache, Attention, Add, SwiGLU,
                  Argmax, ImagePatchPreprocess, PairedPatchEmbedding, GridPositionEmbedding, Bias,
@@ -576,7 +769,11 @@ using ComputeOperation =
                  QuantizedEmbedding, CausalConv1d, GatedDeltaNet, SigmoidGate, PartialMultiAxisRope,
                  QuantizeActivation, Fp8Linear, Fp8GemmLinear, DSpineTapCopy, DSpineFillBlockIds,
                  DSpineContextRopeCache, DSpineDraftAttention, DSpineBridgeNorm, DSpineBridgeGate,
-                 DSpineBridgeResidualNorm, DSpineTopkRefine, DSpineBuildTg>;
+                 DSpineBridgeResidualNorm, DSpineTopkRefine, DSpineBuildTg, HyperConnectionExpand,
+                 GroupedRmsNorm, HyperConnectionSiluScale, HyperConnectionMixReduce,
+                 HyperConnectionCombine, PleNgramLookup, PleGateValue, DilatedCausalConv1dAdd,
+                 MoeTopkRouter, MoeNvfp4Ffn, SharedExpertGateAdd, QsaIndexCompress,
+                 QsaSparseAttention, DFlashGroupedConv, DFlash2CandidateSelect>;
 
 struct ComputeNode final {
   ComputeOperation operation;

@@ -28,7 +28,7 @@ while (($# > 0)); do
       shift
       ;;
     -h | --help)
-      echo "Usage: ./script/run_chat.sh [--model qwen3-vl-8b|qwen3.8-27b-nvfp4|qwen3.8-27b-fp8] [--host 127.0.0.1] [--port 8080] [--cli]"
+      echo "Usage: ./script/run_chat.sh [--model qwen3-vl-8b|qwen3.8-27b-nvfp4|qwen3.8-27b-fp8|qwen4-35b-A3B-nvfp4] [--host 127.0.0.1] [--port 8080] [--cli]"
       exit 0
       ;;
     *)
@@ -51,6 +51,9 @@ case "${model_key}" in
     ;;
   qwen3.8-27b-fp8)
     conf_path="${PROJECT_ROOT}/Omni-Runtime/inference/conf/qwen3_8_27B_fp8.conf"
+    ;;
+  qwen4-35b-A3B-nvfp4)
+    conf_path="${PROJECT_ROOT}/Omni-Runtime/inference/conf/qwen4-35b-A3B-nvfp4.conf"
     ;;
   *)
     echo "Unsupported model: ${model_key}" >&2

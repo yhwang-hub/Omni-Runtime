@@ -173,7 +173,7 @@ def main() -> None:
             )
             print(
                 f"{DIM}[TTFT={ttft_ms:.1f}ms | PrefixHit={stats.get('cached_prefix_tokens', 0)} tok "
-                f"| DeltaPrefill={stats.get('prefill_tokens', 0)} tok "
+                f"| DeltaPrefill={stats.get('prefill_tokens', 0)} tok ({stats.get('prefill_tps', 0.0):.2f} tok/s) "
                 f"| ViTCache={stats.get('is_vision_cache_hit', False)} "
                 f"| Decode={stats.get('decode_tps', 0.0):.2f} tok/s "
                 f"| Step={stats.get('avg_tok_per_step', 1.0):.2f} tok/step{trunc_note}]{RESET}\n"

@@ -473,6 +473,7 @@ private:
          << ",\"decode_tps\":" << result.decode_tokens_per_second()
          << ",\"spec_accept_rate\":" << result.speculative_accept_rate()
          << ",\"avg_tok_per_step\":" << result.average_tokens_per_step()
+         << ",\"gpu_memory_bytes\":" << result.gpu_memory_bytes
          << ",\"is_vision_cache_hit\":" << (result.is_vision_cache_hit ? "true" : "false")
          << ",\"is_truncated\":" << (result.is_truncated_by_length ? "true" : "false")
          << ",\"is_cancelled\":" << (result.is_cancelled ? "true" : "false") << "}";
