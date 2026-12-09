@@ -33,8 +33,27 @@ bool Qwen4WeightSchema::Build(const util::GGUFSerializer &model, const util::GGU
     *id = token->second;
   }
   OMNI_RETURN_VAL_IF(!RegisterWeights(model) || !RegisterWeights(vision), false);
+  OMNI_RETURN_VAL_IF(!DetectExpertQuantization(), false);
   OMNI_RETURN_VAL_IF(!ValidateWeights(), SetError("incompatible Qwen4 GGUF tensor registry"));
   return true;
+}
+
+bool Qwen4WeightSchema::DetectExpertQuantization() {
+  const auto found = weights_.find("blk.0.ffn_gate_exps.weight");
+  OMNI_RETURN_VAL_IF(found == weights_.end(),
+                     SetError("missing blk.0.ffn_gate_exps.weight tensor"));
+  if (found->second.type == util::GGUFTensorType::NVFP4) {
+    model_config_.expert_quantization = ExpertQuantization::kNvfp4;
+    return true;
+  }
+  if (found->second.type == util::GGUFTensorType::FP8_E4M3) {
+    OMNI_RETURN_VAL_IF(model_config_.hidden_size % 128 != 0 ||
+                           model_config_.expert_feed_forward_size % 128 != 0,
+                       SetError("FP8 block-128 experts require dimensions divisible by 128"));
+    model_config_.expert_quantization = ExpertQuantization::kFp8Block128;
+    return true;
+  }
+  return SetError("unsupported Qwen4 MoE expert tensor quantization type");
 }
 
 bool Qwen4WeightSchema::LoadMetadata(const util::GGUFSerializer &model,
@@ -238,6 +257,15 @@ bool Qwen4WeightSchema::ValidateWeights() const {
                      util::GGUFTensorType::FLOAT32),
           false);
     }
+    const bool is_fp8_experts = c.expert_quantization == ExpertQuantization::kFp8Block128;
+    const util::GGUFTensorType expert_weight_type =
+        is_fp8_experts ? util::GGUFTensorType::FP8_E4M3 : util::GGUFTensorType::NVFP4;
+    const std::vector<uint64_t> gate_up_scale_shape =
+        is_fp8_experts ? std::vector<uint64_t>{hidden / 128U, moe_inter / 128U, experts}
+                       : std::vector<uint64_t>{experts};
+    const std::vector<uint64_t> down_scale_shape =
+        is_fp8_experts ? std::vector<uint64_t>{moe_inter / 128U, hidden / 128U, experts}
+                       : std::vector<uint64_t>{experts};
     OMNI_RETURN_VAL_IF(
         !check(p + "ffn_gate_inp.weight", {hidden, experts}, util::GGUFTensorType::BFLOAT16) ||
             !check(p + "ffn_gate_shexp.weight", {hidden, sh_inter},
@@ -246,15 +274,12 @@ bool Qwen4WeightSchema::ValidateWeights() const {
             !check(p + "ffn_down_shexp.weight", {sh_inter, hidden},
                    util::GGUFTensorType::BFLOAT16) ||
             !check(p + "ffn_gate_inp_shexp.weight", {hidden, 1U}, util::GGUFTensorType::BFLOAT16) ||
-            !check(p + "ffn_gate_exps.weight", {hidden, moe_inter, experts},
-                   util::GGUFTensorType::NVFP4) ||
-            !check(p + "ffn_gate_exps.scale", {experts}, util::GGUFTensorType::FLOAT32) ||
-            !check(p + "ffn_up_exps.weight", {hidden, moe_inter, experts},
-                   util::GGUFTensorType::NVFP4) ||
-            !check(p + "ffn_up_exps.scale", {experts}, util::GGUFTensorType::FLOAT32) ||
-            !check(p + "ffn_down_exps.weight", {moe_inter, hidden, experts},
-                   util::GGUFTensorType::NVFP4) ||
-            !check(p + "ffn_down_exps.scale", {experts}, util::GGUFTensorType::FLOAT32),
+            !check(p + "ffn_gate_exps.weight", {hidden, moe_inter, experts}, expert_weight_type) ||
+            !check(p + "ffn_gate_exps.scale", gate_up_scale_shape, util::GGUFTensorType::FLOAT32) ||
+            !check(p + "ffn_up_exps.weight", {hidden, moe_inter, experts}, expert_weight_type) ||
+            !check(p + "ffn_up_exps.scale", gate_up_scale_shape, util::GGUFTensorType::FLOAT32) ||
+            !check(p + "ffn_down_exps.weight", {moe_inter, hidden, experts}, expert_weight_type) ||
+            !check(p + "ffn_down_exps.scale", down_scale_shape, util::GGUFTensorType::FLOAT32),
         false);
   }
   return true;

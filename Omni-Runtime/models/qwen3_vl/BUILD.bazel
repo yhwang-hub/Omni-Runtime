@@ -25,6 +25,7 @@ cc_library(
         "//Omni-Runtime/inference:operator_graph",
         "//Omni-Runtime/inference/common/inference_config:inference_config",
         "//Omni-Runtime/inference/common/image_preprocessor:image_preprocessor",
+        "//Omni-Runtime/inference/common/logits_eval:logits_eval",
         "//Omni-Runtime/inference/common/text_stream:text_stream",
         "//Omni-Runtime/memory:memory",
         "//Omni-Runtime/inference:executor",

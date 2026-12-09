@@ -19,6 +19,15 @@ public:
   static bool MakeGrid(const int32_t source_width_pixels, const int32_t source_height_pixels,
                        const int32_t patch_size, const int32_t merge_size,
                        ImagePatchGrid *const grid);
+  static bool MakeBoundedGrid(const int32_t source_width_pixels, const int32_t source_height_pixels,
+                              const int32_t patch_size, const int32_t merge_size,
+                              const int32_t max_merged_tokens, ImagePatchGrid *const grid);
+  static bool ResizeRgbBilinear(const std::vector<uint8_t> &source_pixels,
+                                const int32_t source_width_pixels,
+                                const int32_t source_height_pixels,
+                                const int32_t target_width_pixels,
+                                const int32_t target_height_pixels,
+                                std::vector<uint8_t> *const resized_pixels);
 };
 
 } // namespace inference

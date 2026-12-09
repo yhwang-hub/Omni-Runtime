@@ -10,6 +10,7 @@
 #include "Omni-Runtime/backend/backend_cuda_utils.h"
 #include "Omni-Runtime/backend/runtime_path.h"
 #include "Omni-Runtime/kernels/backends/cuda/cuda_dispatch.h"
+#include "Omni-Runtime/kernels/ops/linear/fp8_channel_kernel/fp8_channel_cuda_runtime.h"
 #include "Omni-Runtime/kernels/ops/linear/fp8_gemm_kernel/fp8_gemm_cuda_runtime.h"
 #include "Omni-Runtime/kernels/ops/linear/fp8_kernel/fp8_cuda_runtime.h"
 #include "Omni-Runtime/kernels/ops/linear/matmul_kernel/matmul_cuda_runtime.h"
@@ -353,6 +354,21 @@ public:
           return DispatchScalarType(type, [&]<typename T>() {
             return kernels::runtime::CudaOperator<T, Fp8Linear>::LaunchFusedGateUpSwiGlu(
                 *gate, *up, *swiglu);
+          });
+        }
+        const auto *const ch_gate = std::get_if<Fp8ChannelLinear>(&operations[index]);
+        const auto *const ch_up = std::get_if<Fp8ChannelLinear>(&operations[index + 1U]);
+        if (ch_gate != nullptr && ch_up != nullptr && ch_gate->rows <= 8 &&
+            ch_gate->rows == ch_up->rows && ch_gate->inner == ch_up->inner &&
+            ch_gate->columns == ch_up->columns && ch_gate->inner % 16 == 0 &&
+            is_same_view(ch_gate->input, ch_up->input) &&
+            is_same_view(ch_gate->output, swiglu->gate) &&
+            is_same_view(ch_up->output, swiglu->up) &&
+            swiglu->element_count == static_cast<uint64_t>(ch_gate->rows) * ch_gate->columns) {
+          *consumed = 3U;
+          return DispatchScalarType(type, [&]<typename T>() {
+            return kernels::runtime::CudaOperator<T, Fp8ChannelLinear>::LaunchFusedGateUpSwiGlu(
+                *ch_gate, *ch_up, *swiglu);
           });
         }
       }

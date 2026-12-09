@@ -1,6 +1,7 @@
 #include "Omni-Runtime/kernels/api/kernel_registry.h"
 #include "Omni-Runtime/kernels/backends/cuda/cuda_register_helper.h"
 
+#include "Omni-Runtime/kernels/ops/linear/fp8_channel_kernel/fp8_channel_cuda_runtime.h"
 #include "Omni-Runtime/kernels/ops/linear/fused_ffn_kernel/fused_ffn_cuda_runtime.h"
 #include "Omni-Runtime/kernels/ops/linear/quantized_kernel/quantized_cuda_runtime.h"
 
@@ -28,6 +29,7 @@ bool RegisterCudaLinearOps() {
          RegisterBackendManagedCudaOp("ParallelLinear") &&
          RegisterBackendManagedCudaOp("Fp8Linear") &&
          RegisterBackendManagedCudaOp("Fp8GemmLinear") &&
+         RegisterTypedCudaOp<backend::Fp8ChannelLinear>("Fp8ChannelLinear", OpFamily::kLinear) &&
          RegisterTypedCudaOp<backend::QuantizedLinear>("QuantizedLinear", OpFamily::kLinear) &&
          RegisterTypedCudaOp<backend::QuantizeActivation>("QuantizeActivation",
                                                           OpFamily::kLinear) &&

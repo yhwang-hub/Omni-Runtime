@@ -110,9 +110,11 @@ bool Qwen4Model::Load(const std::string &config_path) {
   OMNI_RETURN_VAL_IF(!config_.Load(config_path), SetError(config_.error_message()));
   OMNI_RETURN_VAL_IF(
       (config_.model_name() != "qwen4_35b_a3b_nvfp4" &&
-       config_.model_name() != "qwen4-35b-A3B-nvfp4" && config_.model_name() != "qwen4") ||
+       config_.model_name() != "qwen4-35b-A3B-nvfp4" &&
+       config_.model_name() != "qwen4_35b_a3b_fp8" &&
+       config_.model_name() != "qwen4-35b-A3B-fp8" && config_.model_name() != "qwen4") ||
           config_.compute_type() != ModelWeightType::kBFloat16 ||
-          config_.max_context_tokens() <= 0 || config_.max_context_tokens() > 262144,
+          config_.max_context_tokens() <= 0 || config_.max_context_tokens() > 1048576,
       SetError("qwen4 requires BF16 compute_dtype and a valid context size"));
   std::string graph_path;
   std::string model_path;

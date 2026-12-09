@@ -6,7 +6,6 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "Omni-Runtime/backend/backend.h"
@@ -19,6 +18,12 @@ namespace qwen4 {
 
 class DFlash2Model final {
 public:
+  enum class WeightFormat : int32_t {
+    kBFloat16 = 0,
+    kQ8_0 = 1,
+    kFp8Channel = 2,
+  };
+
   struct Config final {
     int32_t layer_count = 0;
     int32_t hidden_size = 0;
@@ -59,9 +64,12 @@ public:
     return error_message_;
   }
 
-  bool IsQ8Weight(const std::string &name) const {
-    return q8_weights_.contains(name);
+  WeightFormat GetWeightFormat(const std::string &name) const {
+    const auto it = weight_formats_.find(name);
+    return it == weight_formats_.end() ? WeightFormat::kBFloat16 : it->second;
   }
+
+  static std::string ScaleNameForWeight(const std::string &weight_name);
 
   int32_t FindTapIndex(const int32_t target_layer) const;
 
@@ -70,19 +78,27 @@ private:
 
   Config config_;
   std::unordered_map<std::string, memory::BufferPtr> weights_;
-  std::unordered_set<std::string> q8_weights_;
+  std::unordered_map<std::string, WeightFormat> weight_formats_;
   bool is_loaded_ = false;
   std::string error_message_;
 };
 
 class DFlash2Drafter final {
 public:
+  struct StateSnapshot final {
+    int32_t ring_position = 0;
+    std::vector<memory::BufferPtr> key_caches;
+    std::vector<memory::BufferPtr> value_caches;
+  };
+
   explicit DFlash2Drafter(const DFlash2Model &model);
 
   bool Init(const std::shared_ptr<backend::Backend> &backend,
             const WeightStorage &target_embed_weight, const WeightStorage &target_head_weight,
             const int32_t block_size, size_t *const gpu_memory_bytes);
   bool Reset();
+  bool SaveState(StateSnapshot *const snapshot) const;
+  bool RestoreState(const StateSnapshot &snapshot);
   bool AppendContext(const backend::DeviceView &tapped_hidden, const int32_t token_count);
   bool Propose(const int32_t anchor_token, const int32_t max_draft_tokens,
                std::vector<int32_t> *const draft_tokens, double *const elapsed_ms);

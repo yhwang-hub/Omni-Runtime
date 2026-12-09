@@ -113,11 +113,12 @@ template <typename T> struct CudaOperator<T, backend::QsaSparseAttention> final 
                                  static_cast<uint32_t>(args.query_token_count)},
                     .block_dim = {32U, static_cast<uint32_t>(group_size), 1U},
                     .shared_memory_bytes = 0U},
-                backend::cuda_internal::CudaAddress<T>(args.query),
+                backend::cuda_internal::CudaAddress<T>(args.query), index_q_ptr,
                 backend::cuda_internal::CudaAddress<T>(args.key_cache),
-                backend::cuda_internal::CudaAddress<T>(args.value_cache), cache_pos_ptr,
+                backend::cuda_internal::CudaAddress<T>(args.value_cache), comp_k_ptr, cache_pos_ptr,
                 args.query_token_count, args.query_head_count, args.key_value_head_count,
-                args.cached_token_count, args.start_position, args.indexer_budget, partitions,
+                args.cached_token_count, args.start_position, args.index_n_heads,
+                args.index_head_dim, args.indexer_budget, args.compress_ratio, partitions,
                 backend::cuda_internal::CudaAddress<float>(args.decode_partials)),
             false);
         return CudaKernelRuntime::CompileAndLaunch(
@@ -146,11 +147,12 @@ template <typename T> struct CudaOperator<T, backend::QsaSparseAttention> final 
                            static_cast<uint32_t>(args.key_value_head_count), 1U},
               .block_dim = {32U, static_cast<uint32_t>(group_size), 1U},
               .shared_memory_bytes = 0U},
-          backend::cuda_internal::CudaAddress<T>(args.query),
+          backend::cuda_internal::CudaAddress<T>(args.query), index_q_ptr,
           backend::cuda_internal::CudaAddress<T>(args.key_cache),
-          backend::cuda_internal::CudaAddress<T>(args.value_cache), cache_pos_ptr,
+          backend::cuda_internal::CudaAddress<T>(args.value_cache), comp_k_ptr, cache_pos_ptr,
           args.query_token_count, args.query_head_count, args.key_value_head_count,
-          args.cached_token_count, args.start_position, args.indexer_budget,
+          args.cached_token_count, args.start_position, args.index_n_heads, args.index_head_dim,
+          args.indexer_budget, args.compress_ratio,
           backend::cuda_internal::CudaAddress<T>(args.output));
     }
     return CudaKernelRuntime::CompileAndLaunch(

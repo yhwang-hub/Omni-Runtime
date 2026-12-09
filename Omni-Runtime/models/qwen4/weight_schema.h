@@ -33,6 +33,7 @@ public:
 private:
   bool LoadMetadata(const util::GGUFSerializer &model, const util::GGUFSerializer &vision);
   bool RegisterWeights(const util::GGUFSerializer &serializer);
+  bool DetectExpertQuantization();
   bool ValidateWeights() const;
   bool SetError(const std::string &message) {
     error_message_ = message;

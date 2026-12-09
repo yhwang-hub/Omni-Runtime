@@ -15,6 +15,7 @@
     <button class="rail-btn" data-view="models" title="模型库 (Ctrl+3)">📦<span class="lbl">模型</span></button>
     <button class="rail-btn" data-view="serving" title="API 接入 (Ctrl+4)">🔌<span class="lbl">接入</span></button>
     <button class="rail-btn" data-view="tools" title="工具与 MCP (Ctrl+5)">🛠<span class="lbl">工具</span></button>
+    <button class="rail-btn" data-view="eval" title="模型评估 (Ctrl+6)">🎯<span class="lbl">评估</span></button>
     <div class="rail-spacer"></div>
     <button class="rail-btn" id="cmdPaletteBtn" title="命令面板 (Ctrl+K)">⌘<span class="lbl">命令</span></button>
     <button class="rail-btn" id="themeToggleBtn" title="切换深浅主题">🌓<span class="lbl">主题</span></button>
@@ -43,10 +44,15 @@
         <span class="badge ok" id="draftBadge" style="display:none;">DFlash2 Spec</span>
       </div>
       <div class="topbar-right">
-        <div class="ctx-bar" title="当前上下文占用 / 模型最大上下文">
-          <span id="ctxLabel">0 / 8192 tok</span>
+        <div class="ctx-bar" title="当前上下文占用 / 最大 Token 档位">
+          <span id="ctxLabel">0 / 100K tok</span>
           <div class="ctx-track"><div class="ctx-fill" id="ctxFill"></div></div>
         </div>
+        <select id="contextTierSelect" class="tier-select" title="切换最大 Token 档位（低 100K / 中 200K / 高 1M）">
+          <option value="low" selected>低 100K</option>
+          <option value="medium">中 200K</option>
+          <option value="high">高 1M</option>
+        </select>
         <button id="toggleSamplingBtn" title="推理参数与 System Prompt">⚙ 参数</button>
         <button id="toggleArtifactBtn" title="代码与网页实时预览面板">▣ 预览</button>
         <span class="meta-pill" style="display:flex;align-items:center;gap:6px;">
@@ -105,8 +111,13 @@
             <textarea id="systemPromptInput" rows="4" placeholder="例如：请用简洁中文回答，代码附带类型标注..."></textarea>
           </div>
           <div class="field-group">
-            <label><span>Max Tokens</span><span id="maxTokensVal">2048</span></label>
-            <input type="number" id="maxTokens" value="2048" min="16" max="32768" />
+            <label><span>最大 Token 档位</span><span id="maxTokensVal">低 100K</span></label>
+            <div class="tier-group" id="contextTierGroup" role="group" aria-label="最大 Token 档位">
+              <button type="button" class="tier-btn active" data-tier="low">低 100K</button>
+              <button type="button" class="tier-btn" data-tier="medium">中 200K</button>
+              <button type="button" class="tier-btn" data-tier="high">高 1M</button>
+            </div>
+            <div class="card-sub" style="margin-top:4px;">切换档位会自动重载当前模型 KV Cache（默认低档 100K）。</div>
           </div>
           <div class="field-group">
             <label><span>Temperature (参考配置)</span><span id="tempVal">0.0</span></label>
@@ -251,6 +262,137 @@
         </div>
       </div>
     </section>
+
+    <!-- VIEW 6: MODEL EVALUATION WORKBENCH -->
+    <section class="view-pane" id="view-eval">
+      <div class="page-scroll">
+        <div class="page-inner">
+          <div class="page-title">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <h2>模型效果评估工作台</h2>
+              <span class="badge" id="evalEnvBadge">环境检测中...</span>
+            </div>
+            <button id="refreshEvalBtn">↻ 刷新记录</button>
+          </div>
+
+          <!-- Configuration Card -->
+          <div class="card">
+            <div class="eval-form-row">
+              <div class="eval-field">
+                <label>目标评估模型</label>
+                <select id="evalModelSelect" class="model-select"></select>
+              </div>
+              <div class="eval-field">
+                <label>KLD 量化参考模型（可选）</label>
+                <select id="evalRefModelSelect" class="model-select">
+                  <option value="">不对比参考模型</option>
+                </select>
+              </div>
+              <div class="eval-field">
+                <label>评估模式预设</label>
+                <select id="evalPresetSelect" class="model-select"></select>
+              </div>
+              <div class="eval-actions">
+                <button class="primary" id="startEvalBtn">▶ 开始评估</button>
+                <button class="danger" id="cancelEvalBtn" style="display:none;">⏹ 停止评估</button>
+              </div>
+            </div>
+            <div class="card-sub" id="evalPresetDesc" style="margin-top:6px;"></div>
+
+            <details class="eval-advanced">
+              <summary>自定义评估项与参数（PPL 窗数 / 长上下文 / 机制 A/B / 纯文本与 VLM 数据集）</summary>
+              <div class="eval-adv-grid">
+                <label class="eval-chk"><input type="checkbox" id="evalChkPpl" checked /> 短窗 WikiText-2 PPL</label>
+                <label class="eval-num">PPL 窗口数 <input type="number" id="evalPplWindows" value="4" min="1" max="64" /></label>
+                <label class="eval-chk"><input type="checkbox" id="evalChkLongPpl" checked /> 长上下文分桶 PPL</label>
+                <label class="eval-num">长上下文长度 <input type="number" id="evalLongCtx" value="2048" min="512" max="8192" step="512" /></label>
+                <label class="eval-chk"><input type="checkbox" id="evalChkSpecAb" checked /> 投机解码无损 A/B</label>
+                <label class="eval-chk"><input type="checkbox" id="evalChkCacheAb" checked /> 多轮 Prefix Cache A/B</label>
+                <label class="eval-num" title="自动按数据集子集数折算，避免多子集基准样本量爆炸">每数据集目标样本数 <input type="number" id="evalLimit" value="6" min="1" max="500" /></label>
+                <label class="eval-num">Max Tokens <input type="number" id="evalMaxTokens" value="3072" min="256" max="8192" step="256" /></label>
+              </div>
+              <div class="eval-ds-section">
+                <div class="eval-ds-title">纯文本 LLM 基准（EvalScope）</div>
+                <div class="eval-ds-chips" id="evalTextDatasets"></div>
+              </div>
+              <div class="eval-ds-section">
+                <div class="eval-ds-title">单图多模态 VLM 基准（EvalScope）</div>
+                <div class="eval-ds-chips" id="evalVlmDatasets"></div>
+              </div>
+            </details>
+          </div>
+
+          <!-- Live Progress Card -->
+          <div class="card" id="evalProgressCard" style="display:none;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+              <div>
+                <strong id="evalProgStage">正在评估...</strong>
+                <span class="card-sub" id="evalProgMsg" style="margin-left:8px;"></span>
+              </div>
+              <span class="badge" id="evalProgPct">0%</span>
+            </div>
+            <div class="eval-prog-track"><div class="eval-prog-fill" id="evalProgFill"></div></div>
+            <pre class="eval-log-box" id="evalLogBox"></pre>
+          </div>
+
+          <!-- Detailed Result Area -->
+          <div id="evalResultArea" style="display:none;">
+            <div class="page-title" style="margin-top:6px;">
+              <h3 id="evalResultHeading" style="margin:0;">评估报告</h3>
+              <div style="display:flex;gap:8px;">
+                <button id="copyEvalMdBtn">📋 复制 Markdown</button>
+                <button id="exportEvalMdBtn">⬇ 导出报告 (.md)</button>
+              </div>
+            </div>
+            <div class="card eval-summary-card" id="evalSummaryCard" style="display:none;"></div>
+            <div class="card-grid" id="evalKpiCards"></div>
+            <div class="eval-detail-grid" id="evalDetailGrid"></div>
+            <div class="card" id="evalMechCard" style="display:none;"></div>
+            <div class="card" id="evalBenchCard" style="display:none;">
+              <div class="card-label">任务能力评测明细（点击样本可抽查 Bad Cases）</div>
+              <div style="overflow-x:auto;">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>类别</th><th>数据集</th><th>得分</th><th>样本数</th>
+                      <th>思考截断率</th><th>复读循环率</th><th>平均输出 tok</th><th>吞吐 (tok/s)</th><th>抽查</th>
+                    </tr>
+                  </thead>
+                  <tbody id="evalBenchBody"></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="card" id="evalBadCasesCard" style="display:none;">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <div class="card-label" id="evalBadCasesTitle">Bad Cases 抽查</div>
+                <button class="ghost" id="closeBadCasesBtn">✕ 关闭</button>
+              </div>
+              <div id="evalBadCasesBody"></div>
+            </div>
+          </div>
+
+          <!-- History & Multi-Model Comparison Card -->
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+              <div class="card-label" style="margin:0;">历史评估记录（勾选多条可横向对比）</div>
+              <button id="toggleCompareBtn" style="display:none;">⚖ 对比所选模型</button>
+            </div>
+            <div id="evalCompareBox" style="display:none;margin-bottom:14px;"></div>
+            <div style="overflow-x:auto;">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="width:32px;"></th><th>时间</th><th>模型</th><th>模式</th>
+                    <th>状态</th><th>PPL</th><th>KLD</th><th>纯文本均分</th><th>VLM 均分</th><th>耗时</th><th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="evalHistoryBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
 
   <!-- Command Palette Modal (Ctrl+K) -->
@@ -265,6 +407,7 @@
   <div id="toastStack"></div>
 
   <script src="/markdown.js"></script>
+  <script src="/eval.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

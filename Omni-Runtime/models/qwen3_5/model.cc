@@ -28,7 +28,7 @@ bool Qwen35Model::Load(const std::string &config_path) {
           (config_.compute_type() != ModelWeightType::kFloat32 &&
            !(config_.model_name() == "qwen3_8_fp8" &&
              config_.compute_type() == ModelWeightType::kBFloat16)) ||
-          config_.max_context_tokens() <= 0 || config_.max_context_tokens() > 262144,
+          config_.max_context_tokens() <= 0 || config_.max_context_tokens() > 1048576,
       SetError("qwen35 requires FP32 or FP8/BF16 activations and a valid context size"));
   std::string graph_path;
   std::string model_path;

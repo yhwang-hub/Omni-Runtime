@@ -1,5 +1,6 @@
 #include "Omni-Runtime/kernels/backends/opencl/opencl_register_helper.h"
 
+#include "Omni-Runtime/kernels/ops/moe/moe_fp8_kernel/moe_fp8_opencl_runtime.h"
 #include "Omni-Runtime/kernels/ops/moe/moe_kernel/moe_opencl_runtime.h"
 #include "Omni-Runtime/kernels/ops/norm/adarms_kernel/adarms_opencl_runtime.h"
 #include "Omni-Runtime/kernels/ops/norm/hyper_connection_kernel/hyper_connection_opencl_runtime.h"
@@ -15,6 +16,7 @@ bool RegisterOpenCLMoeNormSsmOps() {
   using api::OpFamily;
   return RegisterTypedOpenCLOp<backend::MoeTopkRouter>("MoeTopkRouter", OpFamily::kMoe) &&
          RegisterTypedOpenCLOp<backend::MoeNvfp4Ffn>("MoeNvfp4Ffn", OpFamily::kMoe) &&
+         RegisterTypedOpenCLOp<backend::MoeFp8Ffn>("MoeFp8Ffn", OpFamily::kMoe) &&
          RegisterTypedOpenCLOp<backend::SharedExpertGateAdd>("SharedExpertGateAdd",
                                                              OpFamily::kMoe) &&
          RegisterTypedOpenCLOp<backend::RmsNorm>("RmsNorm", OpFamily::kNormalization) &&

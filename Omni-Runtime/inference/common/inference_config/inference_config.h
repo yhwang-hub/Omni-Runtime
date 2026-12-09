@@ -27,6 +27,7 @@ public:
   ModelWeightType model_weight_type() const;
   ModelWeightType compute_type() const;
   int32_t max_context_tokens() const;
+  void set_max_context_tokens(const int32_t max_context_tokens);
   int32_t max_new_tokens() const;
   int32_t gpu_layer_count() const;
   int32_t image_min_tokens() const;

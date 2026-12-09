@@ -4,6 +4,7 @@
 #include <algorithm>
 
 #include "Omni-Runtime/inference/common/image_preprocessor/image_preprocessor.h"
+#include "Omni-Runtime/inference/common/logits_eval/logits_eval.h"
 #include "Omni-Runtime/inference/generation/autoregressive_runner.h"
 #include "Omni-Runtime/models/components/qwen_vision/graph_binding.h"
 #include "Omni-Runtime/utils/utils.h"
@@ -34,6 +35,12 @@ bool Qwen3VLExecutor::Init() {
 
 bool Qwen3VLExecutor::Execute(const ModelRequest &request, ModelResult *const result) {
   OMNI_RETURN_VAL_IF(result == nullptr, SetError("generation result is null"));
+  if (const auto *const logits_req = std::get_if<LogitsEvalRequest>(&request)) {
+    auto *const logits_out = std::get_if<LogitsEvalResult>(result);
+    OMNI_RETURN_VAL_IF(logits_out == nullptr,
+                       SetError("Qwen3-VL logits evaluation requires LogitsEvalResult"));
+    return EvaluateLogits(*logits_req, logits_out);
+  }
   const auto *const generation = std::get_if<GenerationRequest>(&request);
   auto *const output = std::get_if<GenerationResult>(result);
   OMNI_RETURN_VAL_IF(generation == nullptr || output == nullptr,
@@ -59,6 +66,80 @@ bool Qwen3VLExecutor::Execute(const ModelRequest &request, ModelResult *const re
   OMNI_RETURN_VAL_IF(
       !RunPrefill(&context, output) || !RunDecode(effective_request, context.next_token_id, output),
       SetError(error_message().empty() ? graph_config_.error_message() : error_message()));
+  return true;
+}
+
+bool Qwen3VLExecutor::EvaluateLogits(const LogitsEvalRequest &request,
+                                     LogitsEvalResult *const output) {
+  ClearError();
+  OMNI_RETURN_VAL_IF(output == nullptr, SetError("logits evaluation output is null"));
+  OMNI_RETURN_VAL_IF(context_ == nullptr || context_->decode_plan == nullptr ||
+                         model_.processor().tokenizer() == nullptr,
+                     SetError("Qwen3-VL executor is not initialized"));
+  std::vector<int32_t> tokens = request.token_ids;
+  if (tokens.empty()) {
+    OMNI_RETURN_VAL_IF(!model_.processor().tokenizer()->Encode(request.text, &tokens),
+                       SetError("failed to tokenize text: " +
+                                model_.processor().tokenizer()->error_message()));
+  }
+  const auto &c = model_.data().model_config;
+  const std::string backend_name =
+      std::string("native_") + backend::BackendName(model_.data().backend->kind()) + "(omni-runtime)";
+  if (request.is_tokenize_only) {
+    *output = LogitsEvalResult{};
+    output->token_ids = std::move(tokens);
+    output->vocabulary_size = c.vocabulary_size;
+    output->backend_name = backend_name;
+    return true;
+  }
+  OMNI_RETURN_VAL_IF(static_cast<int32_t>(tokens.size()) > state_.cache_capacity,
+                     SetError("logits evaluation window exceeds cache capacity"));
+  OMNI_RETURN_VAL_IF(!ResetState(), SetError("failed to reset Qwen3-VL state"));
+
+  LogitsEvalHooks hooks;
+  hooks.logits_buffer = context_->language_workspaces.logits.get();
+  hooks.scalar_type = RuntimeScalarType();
+  hooks.vocabulary_size = c.vocabulary_size;
+  hooks.max_verify_tokens = kMaxVerifyTokens;
+  hooks.backend_name = backend_name;
+  hooks.prefill_prefix = [this](const std::vector<int32_t> &prefix, double *const elapsed_ms) {
+    const int32_t len = static_cast<int32_t>(prefix.size());
+    GenerationContext ctx;
+    ctx.enable_prefix_cache = false;
+    ctx.tokens = prefix;
+    ctx.positions.resize(static_cast<size_t>(len) * 3U);
+    for (int32_t axis = 0; axis < 3; ++axis) {
+      for (int32_t i = 0; i < len; ++i) {
+        ctx.positions[static_cast<size_t>(axis) * len + i] = i;
+      }
+    }
+    ctx.image_offset = -1;
+    ctx.image_tokens = 0;
+    ctx.next_position = len;
+    GenerationResult gen_res;
+    OMNI_RETURN_VAL_IF(!RunPrefill(&ctx, &gen_res), false);
+    if (elapsed_ms != nullptr) {
+      *elapsed_ms = gen_res.prefill_time_ms;
+    }
+    return true;
+  };
+  hooks.verify_chunk = [this](const std::vector<int32_t> &chunk, double *const elapsed_ms) {
+    std::vector<int32_t> preds;
+    return RunVerifyStep(chunk, &preds, elapsed_ms);
+  };
+  hooks.commit_chunk = [this](const int32_t chunk_len, const int32_t next_token) {
+    return CommitVerifyStep(chunk_len, next_token);
+  };
+  hooks.decode_single = [this](const int32_t input_token, double *const elapsed_ms) {
+    OMNI_RETURN_VAL_IF(
+        !context_->language_workspaces.sample->CopyFromHost(&input_token, sizeof(input_token)),
+        SetError("failed to upload single-step logits input token"));
+    int32_t ignored_pred = -1;
+    return RunDecodeStep(&ignored_pred, elapsed_ms);
+  };
+  std::string eval_error;
+  OMNI_RETURN_VAL_IF(!RunLogitsEvaluationLoop(request, tokens, hooks, output, &eval_error),
+                     SetError(error_message().empty() ? eval_error : error_message()));
   return true;
 }
 
@@ -348,11 +429,24 @@ bool Qwen3VLExecutor::RunVision(const GenerationRequest &request, GenerationCont
   int32_t height_pixels = 0;
   ImagePatchGrid grid;
   const auto &config = model_.data().vision_config;
+  const int32_t max_vision_tokens = std::min(3072, std::max(64, state_.cache_capacity / 2));
   OMNI_RETURN_VAL_IF(
       !ImagePreprocessor::LoadImage(request.image_path, &pixels, &width_pixels, &height_pixels) ||
-          !ImagePreprocessor::MakeGrid(width_pixels, height_pixels, config.patch_size,
-                                       config.merge_size, &grid),
+          !ImagePreprocessor::MakeBoundedGrid(width_pixels, height_pixels, config.patch_size,
+                                              config.merge_size, max_vision_tokens, &grid),
       SetError("failed to prepare Qwen3-VL image"));
+  const int32_t target_width = grid.width_patches * config.patch_size;
+  const int32_t target_height = grid.height_patches * config.patch_size;
+  if (pixels.size() > context_->vision_workspaces.source->size_bytes()) {
+    std::vector<uint8_t> resized;
+    OMNI_RETURN_VAL_IF(
+        !ImagePreprocessor::ResizeRgbBilinear(pixels, width_pixels, height_pixels, target_width,
+                                              target_height, &resized),
+        SetError("failed to downsample oversized Qwen3-VL image"));
+    pixels = std::move(resized);
+    width_pixels = target_width;
+    height_pixels = target_height;
+  }
   OMNI_RETURN_VAL_IF(grid.merged_token_count > state_.cache_capacity,
                      SetError("Qwen3-VL image exceeds workspace capacity"));
   const auto &workspace = context_->vision_workspaces;

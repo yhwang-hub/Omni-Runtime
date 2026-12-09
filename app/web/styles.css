@@ -158,6 +158,19 @@ select.model-select {
   background: var(--panel-2); color: var(--text-strong); border: 1px solid var(--border);
   border-radius: 8px; padding: 5px 9px; font-size: 13px; font-weight: 600; cursor: pointer;
 }
+select.tier-select {
+  background: var(--panel-2); color: var(--text-strong); border: 1px solid var(--border);
+  border-radius: 8px; padding: 5px 8px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+}
+select.tier-select:hover:not(:disabled) { border-color: var(--accent); }
+.tier-group { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.tier-btn {
+  padding: 7px 6px; font-size: 12.5px; font-weight: 600; text-align: center;
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+}
+.tier-btn.active {
+  background: var(--accent); color: #fff; border-color: var(--accent);
+}
 .meta-pill { font-size: 12px; color: var(--muted); }
 .ctx-bar { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
 .ctx-track { width: 92px; height: 6px; background: var(--panel-2); border-radius: 99px; overflow: hidden; border: 1px solid var(--border); }
@@ -327,8 +340,9 @@ textarea#promptInput:focus { outline: none; border-color: var(--accent); }
 .card-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
 .card {
   background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 15px;
-  display: flex; flex-direction: column; gap: 8px;
+  display: flex; flex-direction: column; gap: 8px; min-width: 0;
 }
+.table-wrap { width: 100%; overflow-x: auto; }
 .card-label { font-size: 12px; color: var(--muted); }
 .card-val { font-size: 24px; font-weight: 700; color: var(--text-strong); }
 .card-sub { font-size: 12px; color: var(--muted); }
@@ -368,6 +382,70 @@ textarea#promptInput:focus { outline: none; border-color: var(--accent); }
 }
 .toast.ok { border-left-color: var(--success); }
 .toast.err { border-left-color: var(--danger); }
+
+/* Evaluation View */
+.eval-form-row { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
+.eval-field { display: flex; flex-direction: column; gap: 5px; flex: 1; min-width: 180px; }
+.eval-field label { font-size: 12px; color: var(--muted); font-weight: 500; }
+.eval-actions { display: flex; gap: 8px; }
+.eval-advanced { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 10px; }
+.eval-advanced summary { cursor: pointer; font-size: 12.5px; color: var(--muted); user-select: none; }
+.eval-adv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; margin-top: 10px; }
+.eval-chk, .eval-num { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text); }
+.eval-num input { width: 76px; background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; }
+.eval-ds-section { margin-top: 10px; }
+.eval-ds-title { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.eval-ds-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.eval-chip {
+  display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px;
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 999px;
+  font-size: 12px; cursor: pointer; user-select: none;
+}
+.eval-chip:has(input:checked) { background: var(--accent-soft); border-color: var(--accent); color: var(--text-strong); }
+.eval-prog-track { height: 8px; background: var(--panel-2); border-radius: 999px; overflow: hidden; margin: 10px 0; }
+.eval-prog-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--success)); transition: width 0.3s; }
+.eval-log-box {
+  background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px;
+  padding: 10px; margin: 0; max-height: 180px; overflow-y: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px;
+  color: var(--muted); white-space: pre-wrap; line-height: 1.45;
+}
+.bad-case-item {
+  border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+  margin-top: 8px; background: var(--panel-2); font-size: 12.5px;
+}
+.bad-case-meta { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; align-items: center; }
+.bad-case-tail {
+  background: var(--code-bg); padding: 8px; border-radius: 6px; font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap; word-break: break-word; color: var(--text); max-height: 140px; overflow-y: auto;
+}
+.eval-summary-card { border-left: 4px solid var(--accent); }
+.eval-summary-card.ok { border-left-color: var(--success); }
+.eval-summary-card.warn { border-left-color: var(--warn); }
+.eval-summary-card.err { border-left-color: var(--danger); }
+.eval-summary-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.eval-summary-headline { font-size: 13.5px; color: var(--text-strong); line-height: 1.5; margin-bottom: 12px; }
+.eval-dim-list { display: flex; flex-direction: column; gap: 6px; }
+.eval-dim-row {
+  display: flex; align-items: flex-start; gap: 8px; padding: 7px 10px;
+  background: var(--panel-2); border-radius: 8px; font-size: 12.5px; line-height: 1.5;
+}
+.eval-dim-name { font-weight: 600; color: var(--text-strong); white-space: nowrap; min-width: 126px; }
+.eval-summary-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-top: 12px; }
+.eval-summary-col { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+.eval-summary-col-title { font-size: 12px; font-weight: 600; margin-bottom: 6px; color: var(--text-strong); }
+.eval-summary-col ul { margin: 0; padding-left: 18px; font-size: 12.5px; line-height: 1.55; color: var(--text); }
+.badge.err { background: rgba(229,83,83,0.14); color: var(--danger); border-color: rgba(229,83,83,0.35); }
+.nowrap { white-space: nowrap; }
+.eval-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+  gap: 14px;
+  margin: 14px 0;
+}
+#evalKpiCards { margin: 14px 0; }
+#evalMechCard, #evalBenchCard, #evalBadCasesCard { margin-bottom: 14px; }
 
 @media (max-width: 900px) {
   aside.sidebar { position: fixed; left: 58px; top: 0; bottom: 0; z-index: 50; box-shadow: var(--shadow); }

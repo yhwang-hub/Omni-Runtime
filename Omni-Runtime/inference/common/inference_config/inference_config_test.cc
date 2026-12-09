@@ -146,6 +146,17 @@ TEST_F(InferenceConfigPathTest, ReloadsAllFieldsWithoutLeakingPreviousModelOptio
   EXPECT_EQ(config.max_context_tokens(), 16384);
 }
 
+TEST_F(InferenceConfigPathTest, SupportsMaxContextTokensEnvOverrideUpToOneMillion) {
+  ASSERT_TRUE(WriteConfig("model_name=qwen4\nmax_context_tokens=8192\n"));
+  setenv("OMNI_MAX_CONTEXT_TOKENS", "1000000", 1);
+  InferenceConfig config;
+  EXPECT_TRUE(config.Load(config_path_.string())) << config.error_message();
+  EXPECT_EQ(config.max_context_tokens(), 1000000);
+  setenv("OMNI_MAX_CONTEXT_TOKENS", "2000000", 1);
+  EXPECT_FALSE(config.Load(config_path_.string()));
+  unsetenv("OMNI_MAX_CONTEXT_TOKENS");
+}
+
 } // namespace
 } // namespace inference
 } // namespace omni_runtime

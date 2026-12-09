@@ -8,6 +8,7 @@ import json
 import mimetypes
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,11 +21,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from eval_service import EvalManager, render_markdown_report
 from server_services import (
     HardwareMonitor,
     ModelCatalog,
     SessionStore,
     ToolManager,
+    normalize_image_bytes,
     parse_conf_file,
 )
 
@@ -94,17 +97,35 @@ MODEL_CONFIGS: Dict[str, str] = {
     "qwen3.8-27b-nvfp4": "Omni-Runtime/inference/conf/qwen3_8_27B_nvfp4.conf",
     "qwen3.8-27b-fp8": "Omni-Runtime/inference/conf/qwen3_8_27B_fp8.conf",
     "qwen4-35b-A3B-nvfp4": "Omni-Runtime/inference/conf/qwen4-35b-A3B-nvfp4.conf",
+    "qwen4-35b-A3B-fp8": "Omni-Runtime/inference/conf/qwen4-35b-A3B-fp8.conf",
 }
+
+CONTEXT_TIERS: Dict[str, Dict[str, Any]] = {
+    "low": {"id": "low", "label": "低 100K", "short_label": "100K", "tokens": 100000},
+    "medium": {"id": "medium", "label": "中 200K", "short_label": "200K", "tokens": 200000},
+    "high": {"id": "high", "label": "高 1M", "short_label": "1M", "tokens": 1000000},
+}
+DEFAULT_CONTEXT_TIER = "low"
 
 
 class OmniDaemonClient:
-    """Manages a single resident omni_chat_daemon process with hot model switching."""
+    """Manages a single resident omni_chat_daemon process with hot model and context-tier switching."""
 
-    def __init__(self, daemon_bin: str, config_path: str, model_alias: str, cwd: str) -> None:
+    def __init__(
+        self,
+        daemon_bin: str,
+        config_path: str,
+        model_alias: str,
+        cwd: str,
+        context_tier: str = DEFAULT_CONTEXT_TIER,
+    ) -> None:
+        if context_tier not in CONTEXT_TIERS:
+            raise ValueError(f"Unsupported context tier: {context_tier}")
         self._daemon_bin = daemon_bin
         self._config_path = config_path
         self._model_alias = model_alias
         self._cwd = cwd
+        self._context_tier = context_tier
         self._proc: Optional[subprocess.Popen[str]] = None
         self._write_lock = threading.Lock()
         self._req_lock = threading.Lock()
@@ -118,6 +139,14 @@ class OmniDaemonClient:
     def model_alias(self) -> str:
         return self._model_alias
 
+    @property
+    def context_tier(self) -> str:
+        return self._context_tier
+
+    @property
+    def max_context_tokens(self) -> int:
+        return int(CONTEXT_TIERS[self._context_tier]["tokens"])
+
     def available_models(self) -> List[str]:
         models: List[str] = []
         for name, rel_conf in MODEL_CONFIGS.items():
@@ -127,26 +156,76 @@ class OmniDaemonClient:
             models.insert(0, self._model_alias)
         return models
 
-    def switch_model(self, target_model: str) -> Dict[str, Any]:
+    def _restart_locked(
+        self,
+        target_model: str,
+        conf_path: str,
+        target_tier: str,
+    ) -> Dict[str, Any]:
+        prev_model = self._model_alias
+        prev_conf = self._config_path
+        prev_tier = self._context_tier
+        self.stop()
+        self._config_path = conf_path
+        self._model_alias = target_model
+        self._context_tier = target_tier
+        self._ready_event = threading.Event()
+        self._ready_info = {}
+        self._startup_error = ""
+        try:
+            self.start()
+            return self.model_info
+        except Exception as exc:
+            self.stop()
+            self._config_path = prev_conf
+            self._model_alias = prev_model
+            self._context_tier = prev_tier
+            self._ready_event = threading.Event()
+            self._ready_info = {}
+            self._startup_error = ""
+            try:
+                self.start()
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"切换至 {target_model} ({CONTEXT_TIERS[target_tier]['label']}) 失败（已回滚至 {prev_model} / {CONTEXT_TIERS[prev_tier]['label']}）: {exc}"
+            ) from exc
+
+    def switch_model(self, target_model: str, target_tier: Optional[str] = None) -> Dict[str, Any]:
         if target_model not in MODEL_CONFIGS:
             raise ValueError(f"Unsupported model: {target_model}")
+        tier = target_tier or self._context_tier
+        if tier not in CONTEXT_TIERS:
+            raise ValueError(f"Unsupported context tier: {tier}")
         conf_path = str((Path(self._cwd) / MODEL_CONFIGS[target_model]).resolve())
         if not Path(conf_path).is_file():
             raise FileNotFoundError(f"Model config not found: {conf_path}")
         with self._req_lock:
-            if target_model == self._model_alias and self._proc is not None and self._proc.poll() is None:
+            if (
+                target_model == self._model_alias
+                and tier == self._context_tier
+                and self._proc is not None
+                and self._proc.poll() is None
+            ):
                 return self.model_info
-            self.stop()
-            self._config_path = conf_path
-            self._model_alias = target_model
-            self._ready_event = threading.Event()
-            self._ready_info = {}
-            self._startup_error = ""
-            self.start()
-            return self.model_info
+            return self._restart_locked(target_model, conf_path, tier)
+
+    def switch_context_tier(self, target_tier: str) -> Dict[str, Any]:
+        if target_tier not in CONTEXT_TIERS:
+            raise ValueError(f"Unsupported context tier: {target_tier}. Choices: {list(CONTEXT_TIERS)}")
+        with self._req_lock:
+            if target_tier == self._context_tier and self._proc is not None and self._proc.poll() is None:
+                return self.model_info
+            return self._restart_locked(self._model_alias, self._config_path, target_tier)
 
     def start(self) -> None:
-        cmd = [self._daemon_bin, "--config", self._config_path]
+        cmd = [
+            self._daemon_bin,
+            "--config",
+            self._config_path,
+            "--max-context-tokens",
+            str(self.max_context_tokens),
+        ]
         self._proc = subprocess.Popen(
             cmd,
             cwd=self._cwd,
@@ -167,7 +246,8 @@ class OmniDaemonClient:
     def model_info(self) -> Dict[str, Any]:
         info = dict(self._ready_info)
         conf_kv = parse_conf_file(Path(self._config_path))
-        info["max_context_tokens"] = int(conf_kv.get("max_context_tokens", "8192"))
+        info["context_tier"] = self._context_tier
+        info["max_context_tokens"] = self.max_context_tokens
         info["has_draft"] = bool(conf_kv.get("draft_model_path", ""))
         info["draft_block_size"] = int(conf_kv.get("draft_block_size", "0"))
         info["compute_dtype"] = conf_kv.get("compute_dtype", "auto")
@@ -202,30 +282,38 @@ class OmniDaemonClient:
         for q in list(self._queues.values()):
             q.put({"type": "error", "message": "daemon process exited"})
 
-    def resolve_image(self, image_url: str, session_store: Optional[SessionStore] = None) -> str:
+    def resolve_image(
+        self,
+        image_url: str,
+        session_store: Optional[SessionStore] = None,
+        ephemeral: bool = False,
+    ) -> str:
         """Converts data:image/...;base64,..., /v1/uploads/..., or file:// URL to a local path."""
         if image_url.startswith("/v1/uploads/") and session_store is not None:
             resolved = session_store.resolve_upload_path(image_url)
             if resolved is not None:
                 return str(resolved)
         if image_url.startswith("data:"):
-            if session_store is not None:
+            if session_store is not None and not ephemeral:
                 _, path = session_store.save_data_url(image_url)
                 return str(path)
             header, _, b64_data = image_url.partition(",")
-            raw = base64.b64decode(b64_data)
-            ext = ".jpg"
-            if "png" in header:
-                ext = ".png"
-            elif "webp" in header:
-                ext = ".webp"
+            raw, ext = normalize_image_bytes(base64.b64decode(b64_data), header)
             digest = hashlib.sha256(raw).hexdigest()[:24]
             path = self._image_cache_dir / f"{digest}{ext}"
             if not path.exists():
                 path.write_bytes(raw)
             return str(path)
         if image_url.startswith("file://"):
-            return image_url[len("file://") :]
+            local = Path(image_url[len("file://") :])
+            if local.is_file() and local.suffix.lower() in (".webp", ".gif", ".bmp", ".tiff"):
+                raw, ext = normalize_image_bytes(local.read_bytes(), local.suffix)
+                digest = hashlib.sha256(raw).hexdigest()[:24]
+                path = self._image_cache_dir / f"{digest}{ext}"
+                if not path.exists():
+                    path.write_bytes(raw)
+                return str(path)
+            return str(local)
         return image_url
 
     def send_cancel(self, req_id: str) -> None:
@@ -253,7 +341,7 @@ class OmniDaemonClient:
                 while True:
                     event = q.get()
                     yield event
-                    if event.get("type") in ("done", "error"):
+                    if event.get("type") in ("done", "eval_done", "error"):
                         break
             finally:
                 self._queues.pop(req_id, None)
@@ -272,12 +360,17 @@ class OmniDaemonClient:
         finally:
             self._proc = None
 
+    def cleanup(self) -> None:
+        self.stop()
+        shutil.rmtree(self._image_cache_dir, ignore_errors=True)
+
 
 def parse_openai_messages(
     daemon: OmniDaemonClient,
     raw_messages: List[Dict[str, Any]],
     strip_thinking: bool,
     session_store: Optional[SessionStore] = None,
+    ephemeral_images: bool = False,
 ) -> Tuple[List[Dict[str, Any]], str]:
     parsed: List[Dict[str, Any]] = []
     image_path = ""
@@ -299,7 +392,9 @@ def parse_openai_messages(
                     url_obj = part.get("image_url", {})
                     url = url_obj.get("url", "") if isinstance(url_obj, dict) else str(url_obj)
                     if url:
-                        image_path = daemon.resolve_image(url, session_store)
+                        image_path = daemon.resolve_image(
+                            url, session_store, ephemeral=ephemeral_images
+                        )
                         has_image = True
         text = "".join(text_parts)
         if strip_thinking and role == "assistant":
@@ -317,6 +412,10 @@ def make_handler(
     monitor: HardwareMonitor,
     catalog: ModelCatalog,
     tools: ToolManager,
+    eval_manager: EvalManager,
+    default_speculative: bool = True,
+    default_prefix_cache: bool = True,
+    ephemeral_images: bool = False,
 ):
     def _health_payload() -> Dict[str, Any]:
         info = daemon.model_info
@@ -327,11 +426,14 @@ def make_handler(
             "architecture": info.get("model", ""),
             "backend": info.get("backend", ""),
             "supports_images": info.get("supports_images", False),
-            "max_context_tokens": info.get("max_context_tokens", 8192),
+            "context_tier": info.get("context_tier", DEFAULT_CONTEXT_TIER),
+            "context_tiers": list(CONTEXT_TIERS.values()),
+            "max_context_tokens": info.get("max_context_tokens", CONTEXT_TIERS[DEFAULT_CONTEXT_TIER]["tokens"]),
             "has_draft": info.get("has_draft", False),
             "draft_block_size": info.get("draft_block_size", 0),
             "compute_dtype": info.get("compute_dtype", "auto"),
             "uptime_sec": round(monitor.uptime_sec, 1),
+            "eval_active_run_id": eval_manager.get_presets().get("active_run_id"),
         }
 
     class OmniRequestHandler(BaseHTTPRequestHandler):
@@ -378,6 +480,14 @@ def make_handler(
                 ok = session_store.delete_session(sid)
                 self._send_json(200, {"deleted": ok, "id": sid})
                 return
+            if path.startswith("/v1/eval/runs/"):
+                run_id = path[len("/v1/eval/runs/") :]
+                try:
+                    ok = eval_manager.delete_run(run_id)
+                    self._send_json(200, {"deleted": ok, "id": run_id})
+                except Exception as exc:
+                    self._send_json(409, {"error": {"message": str(exc)}})
+                return
             self._send_json(404, {"error": {"message": f"Not found: {path}"}})
 
         def do_GET(self) -> None:
@@ -418,6 +528,35 @@ def make_handler(
             if path == "/v1/tools":
                 self._send_json(200, tools.get_config())
                 return
+            if path == "/v1/eval/presets":
+                self._send_json(200, eval_manager.get_presets())
+                return
+            if path == "/v1/eval/runs":
+                self._send_json(200, {"runs": eval_manager.list_runs()})
+                return
+            if path.startswith("/v1/eval/runs/"):
+                suffix = path[len("/v1/eval/runs/") :]
+                if suffix.endswith("/export"):
+                    run_id = suffix[: -len("/export")]
+                    run = eval_manager.get_run(run_id)
+                    if run is None:
+                        self._send_json(404, {"error": {"message": "Evaluation run not found"}})
+                        return
+                    md = render_markdown_report(run).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                    self.send_header("Content-Disposition", f'attachment; filename="{run_id}.md"')
+                    self.send_header("Content-Length", str(len(md)))
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    self.wfile.write(md)
+                    return
+                run = eval_manager.get_run(suffix)
+                if run is None:
+                    self._send_json(404, {"error": {"message": "Evaluation run not found"}})
+                    return
+                self._send_json(200, {"run": run})
+                return
             if path.startswith("/v1/uploads/"):
                 upload_file = session_store.resolve_upload_path(path)
                 if upload_file is not None:
@@ -450,12 +589,48 @@ def make_handler(
                 return
 
             if path == "/v1/models/switch":
+                if eval_manager.get_presets().get("active_run_id"):
+                    self._send_json(
+                        409,
+                        {"error": {"message": "模型评估正在进行中，请先等待完成或取消评估后再切换模型"}},
+                    )
+                    return
                 target_model = str(body.get("model", "")).strip()
+                target_tier = str(body.get("context_tier", "")).strip() or None
                 try:
-                    daemon.switch_model(target_model)
+                    daemon.switch_model(target_model, target_tier=target_tier)
                     self._send_json(200, _health_payload())
                 except Exception as exc:
                     self._send_json(400, {"error": {"message": str(exc)}})
+                return
+
+            if path == "/v1/context/tier":
+                if eval_manager.get_presets().get("active_run_id"):
+                    self._send_json(
+                        409,
+                        {"error": {"message": "模型评估正在进行中，请先等待完成或取消评估后再切换上下文档位"}},
+                    )
+                    return
+                target_tier = str(body.get("tier", "")).strip()
+                try:
+                    daemon.switch_context_tier(target_tier)
+                    self._send_json(200, _health_payload())
+                except Exception as exc:
+                    self._send_json(400, {"error": {"message": str(exc)}})
+                return
+
+            if path == "/v1/eval/runs":
+                try:
+                    run = eval_manager.start_run(body)
+                    self._send_json(200, {"run": run})
+                except Exception as exc:
+                    self._send_json(400, {"error": {"message": str(exc)}})
+                return
+
+            if path.startswith("/v1/eval/runs/") and path.endswith("/cancel"):
+                run_id = path[len("/v1/eval/runs/") : -len("/cancel")]
+                ok = eval_manager.cancel_run(run_id)
+                self._send_json(200, {"cancelled": ok, "id": run_id})
                 return
 
             if path == "/v1/sessions":
@@ -494,16 +669,26 @@ def make_handler(
 
             req_id = str(body.get("request_id") or f"chatcmpl-{uuid.uuid4().hex[:12]}")
             is_stream = bool(body.get("stream", False))
-            max_tokens = int(body.get("max_tokens", 2048))
-            is_speculative = bool(body.get("enable_speculative", True))
-            enable_cache = bool(body.get("enable_prefix_cache", True))
+            raw_max_tokens = body.get("max_completion_tokens")
+            if raw_max_tokens is None:
+                raw_max_tokens = body.get("max_tokens")
+            max_tokens = int(raw_max_tokens) if raw_max_tokens is not None else 2048
+            raw_thinking_budget = body.get("thinking_budget")
+            thinking_budget = int(raw_thinking_budget) if raw_thinking_budget is not None else 0
+            is_speculative = bool(body.get("enable_speculative", default_speculative))
+            enable_cache = bool(body.get("enable_prefix_cache", default_prefix_cache))
             strip_thinking = bool(body.get("strip_thinking_history", False))
+            split_thinking = bool(body.get("split_thinking", True))
             enable_tools = bool(body.get("enable_tools", False))
             stop_raw = body.get("stop", [])
             stop_sequences = [stop_raw] if isinstance(stop_raw, str) else list(stop_raw or [])
 
             messages, image_path = parse_openai_messages(
-                daemon, raw_messages, strip_thinking, session_store
+                daemon,
+                raw_messages,
+                strip_thinking,
+                session_store,
+                ephemeral_images=ephemeral_images,
             )
             if enable_tools and messages:
                 last_user = next(
@@ -519,8 +704,10 @@ def make_handler(
                 "type": "generate",
                 "id": req_id,
                 "messages": messages,
+                "assistant_prefill": str(body.get("assistant_prefill") or ""),
                 "image_path": image_path,
                 "max_new_tokens": max_tokens,
+                "thinking_budget_tokens": thinking_budget,
                 "is_speculative_enabled": is_speculative,
                 "enable_prefix_cache": enable_cache,
                 "auto_clamp_max_new_tokens": True,
@@ -528,11 +715,13 @@ def make_handler(
             }
 
             if is_stream:
-                self._handle_stream(req_id, command)
+                self._handle_stream(req_id, command, split_thinking=split_thinking)
             else:
-                self._handle_non_stream(req_id, command)
+                self._handle_non_stream(req_id, command, split_thinking=split_thinking)
 
-        def _handle_stream(self, req_id: str, command: Dict[str, Any]) -> None:
+        def _handle_stream(
+            self, req_id: str, command: Dict[str, Any], split_thinking: bool = True
+        ) -> None:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
@@ -542,12 +731,14 @@ def make_handler(
 
             model_alias = daemon.model_alias
             created = int(time.time())
-            splitter = ThinkStreamSplitter()
+            splitter = ThinkStreamSplitter() if split_thinking else None
             try:
                 for event in daemon.generate(req_id, command):
                     etype = event.get("type")
                     if etype == "token":
-                        for field, text in splitter.feed(event.get("text", "")):
+                        raw_text = event.get("text", "")
+                        emitted = splitter.feed(raw_text) if splitter is not None else [("content", raw_text)]
+                        for field, text in emitted:
                             chunk = {
                                 "id": req_id,
                                 "object": "chat.completion.chunk",
@@ -562,7 +753,8 @@ def make_handler(
                             )
                             self.wfile.flush()
                     elif etype == "done":
-                        for field, text in splitter.flush():
+                        flushed = splitter.flush() if splitter is not None else []
+                        for field, text in flushed:
                             chunk = {
                                 "id": req_id,
                                 "object": "chat.completion.chunk",
@@ -630,22 +822,27 @@ def make_handler(
             except (BrokenPipeError, ConnectionResetError):
                 daemon.send_cancel(req_id)
 
-        def _handle_non_stream(self, req_id: str, command: Dict[str, Any]) -> None:
+        def _handle_non_stream(
+            self, req_id: str, command: Dict[str, Any], split_thinking: bool = True
+        ) -> None:
             model_alias = daemon.model_alias
-            splitter = ThinkStreamSplitter()
+            splitter = ThinkStreamSplitter() if split_thinking else None
             content_parts: List[str] = []
             reasoning_parts: List[str] = []
             stats: Dict[str, Any] = {}
             for event in daemon.generate(req_id, command):
                 etype = event.get("type")
                 if etype == "token":
-                    for field, text in splitter.feed(event.get("text", "")):
+                    raw_text = event.get("text", "")
+                    emitted = splitter.feed(raw_text) if splitter is not None else [("content", raw_text)]
+                    for field, text in emitted:
                         if field == "reasoning_content":
                             reasoning_parts.append(text)
                         else:
                             content_parts.append(text)
                 elif etype == "done":
-                    for field, text in splitter.flush():
+                    flushed = splitter.flush() if splitter is not None else []
+                    for field, text in flushed:
                         if field == "reasoning_content":
                             reasoning_parts.append(text)
                         else:
@@ -655,12 +852,59 @@ def make_handler(
                 elif etype == "error":
                     self._send_json(500, {"error": {"message": event.get("message", "error")}})
                     return
+            content_text = "".join(content_parts)
+            reasoning_text = "".join(reasoning_parts)
+            # When thinking budget is hit before </think>, continue directly after </think>\n
+            # via assistant_prefill so the model cannot re-open a second <think> block.
+            if stats.get("is_thinking_budget_reached") and not content_text.strip():
+                rem_tokens = max(
+                    256,
+                    int(command.get("max_new_tokens", 2048)) - int(stats.get("decode_tokens", 0)),
+                )
+                conv_cmd = dict(command)
+                conv_cmd["id"] = f"{req_id}-conv"
+                conv_cmd["assistant_prefill"] = (
+                    f"<think>{reasoning_text}\n"
+                    "Okay, I have thought enough and will now provide the concise final answer.\n"
+                    "</think>\n"
+                )
+                conv_cmd["max_new_tokens"] = rem_tokens
+                conv_cmd["thinking_budget_tokens"] = 0
+                conv_cmd["enable_prefix_cache"] = True
+                conv_splitter = ThinkStreamSplitter() if split_thinking else None
+                conv_content: List[str] = []
+                for ev in daemon.generate(conv_cmd["id"], conv_cmd):
+                    et = ev.get("type")
+                    if et == "token":
+                        raw_t = ev.get("text", "")
+                        em = conv_splitter.feed(raw_t) if conv_splitter is not None else [("content", raw_t)]
+                        for fld, txt in em:
+                            if fld != "reasoning_content":
+                                conv_content.append(txt)
+                    elif et == "done":
+                        fl = conv_splitter.flush() if conv_splitter is not None else []
+                        for fld, txt in fl:
+                            if fld != "reasoning_content":
+                                conv_content.append(txt)
+                        stats["decode_tokens"] = int(stats.get("decode_tokens", 0)) + int(ev.get("decode_tokens", 0)) + 1
+                        stats["decode_time_ms"] = float(stats.get("decode_time_ms", 0.0)) + float(ev.get("decode_time_ms", 0.0))
+                        stats["is_truncated"] = bool(ev.get("is_truncated", False))
+                raw_conv = "".join(conv_content)
+                close_idx = raw_conv.rfind("</think>")
+                if close_idx != -1:
+                    reasoning_text = (reasoning_text + "\n" + raw_conv[:close_idx]).strip()
+                    raw_conv = raw_conv[close_idx + len("</think>") :].lstrip("\r\n ")
+                if raw_conv.strip():
+                    content_text = raw_conv
+            # Fall back to reasoning text if generation truncated inside <think> before producing an answer.
+            if not content_text.strip() and reasoning_text:
+                content_text = reasoning_text
             message: Dict[str, Any] = {
                 "role": "assistant",
-                "content": "".join(content_parts),
+                "content": content_text,
             }
-            if reasoning_parts:
-                message["reasoning_content"] = "".join(reasoning_parts)
+            if reasoning_text:
+                message["reasoning_content"] = reasoning_text
             prompt_tokens = stats.get("prefill_tokens", 0) + stats.get("cached_prefix_tokens", 0)
             completion_tokens = stats.get("decode_tokens", 0) + 1
             is_truncated = bool(stats.get("is_truncated", False))
@@ -840,22 +1084,61 @@ def main() -> None:
     parser.add_argument("--model-name", default="omni-model", help="Served model display name")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host")
     parser.add_argument("--port", type=int, default=8080, help="Bind port")
+    parser.add_argument(
+        "--context-tier",
+        default=DEFAULT_CONTEXT_TIER,
+        choices=list(CONTEXT_TIERS.keys()),
+        help="Context capacity tier: low (100K), medium (200K), high (1M)",
+    )
     parser.add_argument("--cwd", default=os.getcwd(), help="Working directory for daemon")
+    parser.add_argument(
+        "--disable-speculative",
+        action="store_true",
+        help="Disable speculative decoding by default unless overridden per request",
+    )
+    parser.add_argument(
+        "--disable-prefix-cache",
+        action="store_true",
+        help="Disable prefix cache by default unless overridden per request",
+    )
+    parser.add_argument(
+        "--ephemeral-images",
+        action="store_true",
+        help="Store inline base64 images in a temporary cache instead of persistent uploads/",
+    )
     args = parser.parse_args()
 
     web_root = Path(__file__).resolve().parent / "web"
-    daemon = OmniDaemonClient(args.daemon, args.config, args.model_name, args.cwd)
+    daemon = OmniDaemonClient(
+        args.daemon,
+        args.config,
+        args.model_name,
+        args.cwd,
+        context_tier=args.context_tier,
+    )
     session_store = SessionStore()
     monitor = HardwareMonitor()
     catalog = ModelCatalog(daemon.project_root, MODEL_CONFIGS)
     tools = ToolManager()
+    eval_manager = EvalManager(daemon, server_port=args.port, server_host=args.host)
     print(f"[omni-server] Loading model from {args.config} ...", flush=True)
     daemon.start()
     print(f"[omni-server] Model ready: {daemon.model_info}", flush=True)
 
     server = ThreadingHTTPServer(
         (args.host, args.port),
-        make_handler(daemon, web_root, session_store, monitor, catalog, tools),
+        make_handler(
+            daemon,
+            web_root,
+            session_store,
+            monitor,
+            catalog,
+            tools,
+            eval_manager,
+            default_speculative=not args.disable_speculative,
+            default_prefix_cache=not args.disable_prefix_cache,
+            ephemeral_images=args.ephemeral_images,
+        ),
     )
     print(f"[omni-server] Web Chat UI:  http://{args.host}:{args.port}/", flush=True)
     print(f"[omni-server] OpenAI API:   http://{args.host}:{args.port}/v1/chat/completions", flush=True)
@@ -865,7 +1148,7 @@ def main() -> None:
         print("\n[omni-server] Shutting down...", flush=True)
     finally:
         server.server_close()
-        daemon.stop()
+        daemon.cleanup()
 
 
 if __name__ == "__main__":

@@ -36,7 +36,9 @@ bool Qwen4Executor::AllocateStorage() {
   const size_t recurrent = static_cast<size_t>(c.recurrent_value_heads) * c.recurrent_head_size;
   const size_t channels =
       recurrent + 2U * static_cast<size_t>(c.recurrent_key_heads) * c.recurrent_head_size;
-  const size_t patches = capacity * v.merge_size * v.merge_size;
+  const size_t vision_capacity =
+      std::min<size_t>(capacity, static_cast<size_t>(kDefaultMaxVisionMergedTokens));
+  const size_t patches = vision_capacity * v.merge_size * v.merge_size;
   const size_t vision_hidden = patches * v.hidden_size;
   const size_t scalar_bytes = backend::ElementBytes(ComputeType());
 
@@ -52,10 +54,8 @@ bool Qwen4Executor::AllocateStorage() {
        batch * c.expert_used_count * c.expert_feed_forward_size * sizeof(float)},
       {"qsa_index_q", batch * qsa_q * sizeof(float)},
       {"decode_partials",
-       std::max<size_t>(((capacity + 127U) / 128U) * c.query_head_count * (c.head_size + 2U),
-                        static_cast<size_t>(kMaxVerifyTokens) * 8U * c.query_head_count *
-                            (c.head_size + 2U)) *
-           sizeof(float)},
+       std::max<size_t>(24U, static_cast<size_t>(kMaxVerifyTokens) * 8U) * c.query_head_count *
+           (c.head_size + 2U) * sizeof(float)},
       {"vision_source", patches * v.patch_value_count()},
       {"vision_key", vision_hidden * sizeof(uint16_t)},
       {"vision_value", vision_hidden * sizeof(uint16_t)},
@@ -114,7 +114,7 @@ bool Qwen4Executor::AllocateStorage() {
       {"vision_attention", vision_hidden},
       {"vision_projected", vision_hidden},
       {"vision_feed_forward", patches * std::max(v.feed_forward_size, v.merged_hidden_size())},
-      {"image_embedding", capacity * hidden},
+      {"image_embedding", vision_capacity * hidden},
   };
   for (const auto &[name, count] : scalar_workspaces) {
     OMNI_RETURN_VAL_IF(!Allocate(name, count * scalar_bytes), false);
@@ -224,6 +224,8 @@ bool Qwen4Executor::ResetState() {
   state_.used_token_count = 0;
   state_.next_rope_position = 0;
   state_.last_verify_count = 0;
+  state_.pending_token_id = -1;
+  state_.cached_tokens.clear();
   state_.pending_verify_tokens.clear();
   if (context_.dflash2 != nullptr) {
     OMNI_RETURN_VAL_IF(!context_.dflash2->Reset(), SetError(context_.dflash2->error_message()));

@@ -11,7 +11,13 @@ namespace omni_runtime {
 namespace inference {
 namespace qwen4 {
 
+enum class ExpertQuantization : int32_t {
+  kNvfp4 = 0,
+  kFp8Block128 = 1,
+};
+
 struct Qwen4Config final : public qwen3::LanguageConfig {
+  ExpertQuantization expert_quantization = ExpertQuantization::kNvfp4;
   int32_t rotary_size = 0;
   int32_t convolution_size = 0;
   int32_t recurrent_head_size = 0;

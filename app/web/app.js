@@ -15,7 +15,8 @@
     activeRequestId: null,
     abortController: null,
     model: "omni-model",
-    maxContextTokens: 8192,
+    contextTier: "low",
+    maxContextTokens: 100000,
     autoFollowScroll: true,
     artifact: null,
     toolsConfig: { system_prompt: "", builtin_tools: { datetime: true, calculator: true, web_search: false }, mcp_servers: [] },
@@ -155,7 +156,30 @@
     }
   }
 
-  /* -------------------- Context Bar -------------------- */
+  /* -------------------- Context Bar & Tiers -------------------- */
+  const TIER_LABELS = {
+    low: "低 100K",
+    medium: "中 200K",
+    high: "高 1M",
+  };
+
+  function formatTokenCapacity(tokens) {
+    if (tokens >= 1000000) return `${(tokens / 1000000).toFixed(tokens % 1000000 === 0 ? 0 : 1)}M`;
+    if (tokens >= 1000) return `${Math.round(tokens / 1000)}K`;
+    return String(tokens);
+  }
+
+  function syncContextTierUI() {
+    const tier = state.contextTier || "low";
+    const sel = $("contextTierSelect");
+    if (sel) sel.value = tier;
+    const val = $("maxTokensVal");
+    if (val) val.textContent = TIER_LABELS[tier] || formatTokenCapacity(state.maxContextTokens);
+    document.querySelectorAll("#contextTierGroup .tier-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.tier === tier);
+    });
+  }
+
   function updateContextBar(sess) {
     let total = 0;
     if (sess) {
@@ -167,9 +191,9 @@
         }
       }
     }
-    const maxCtx = state.maxContextTokens || 8192;
+    const maxCtx = state.maxContextTokens || 100000;
     const pct = Math.min(100, (total / maxCtx) * 100);
-    $("ctxLabel").textContent = `${total} / ${maxCtx} tok`;
+    $("ctxLabel").textContent = `${total} / ${formatTokenCapacity(maxCtx)} tok`;
     const fill = $("ctxFill");
     fill.style.width = `${pct.toFixed(1)}%`;
     fill.className = "ctx-fill" + (pct > 85 ? " full" : pct > 65 ? " high" : "");
@@ -510,7 +534,7 @@
           model: state.model,
           messages: apiMessages,
           stream: true,
-          max_tokens: parseInt($("maxTokens").value || "2048", 10),
+          max_tokens: state.maxContextTokens || 100000,
           temperature: parseFloat($("tempSlider").value || "0"),
           top_p: parseFloat($("topPSlider").value || "1"),
           enable_prefix_cache: $("chkCache").checked,
@@ -584,7 +608,8 @@
   /* -------------------- Health & Model Switching -------------------- */
   function applyHealth(data) {
     state.model = data.model || "omni-model";
-    state.maxContextTokens = Number(data.max_context_tokens || 8192);
+    state.contextTier = data.context_tier || "low";
+    state.maxContextTokens = Number(data.max_context_tokens || 100000);
     const sel = $("modelSelect");
     const models = Array.isArray(data.available_models) && data.available_models.length > 0
       ? data.available_models
@@ -600,6 +625,7 @@
     $("archName").textContent = data.architecture || "native";
     $("backendName").textContent = data.backend || "cuda";
     $("draftBadge").style.display = data.has_draft ? "inline-block" : "none";
+    syncContextTierUI();
     updateContextBar(activeSession());
     renderServingView();
   }
@@ -641,6 +667,41 @@
     } finally {
       $("modelSelect").disabled = false;
       $("sendBtn").disabled = false;
+    }
+  }
+
+  async function switchContextTier(tier) {
+    if (!tier || tier === state.contextTier || state.activeRequestId) {
+      syncContextTierUI();
+      return;
+    }
+    const label = TIER_LABELS[tier] || tier;
+    $("contextTierSelect").disabled = true;
+    $("modelSelect").disabled = true;
+    $("sendBtn").disabled = true;
+    document.querySelectorAll("#contextTierGroup .tier-btn").forEach((b) => { b.disabled = true; });
+    setStatus(`正在切换至 ${label}...`, "busy");
+    toast(`正在将最大 Token 切换至 ${label} 并重载 KV Cache，请稍候...`);
+    try {
+      const res = await fetch("/v1/context/tier", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tier }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error?.message || "switch context tier failed");
+      applyHealth(data);
+      setStatus("就绪", "ok");
+      toast(`已切换至最大 Token 档位：${label}`, "ok");
+    } catch (err) {
+      toast("切换档位失败: " + err.message, "err");
+      syncContextTierUI();
+      setStatus("就绪", "ok");
+    } finally {
+      $("contextTierSelect").disabled = false;
+      $("modelSelect").disabled = false;
+      $("sendBtn").disabled = false;
+      document.querySelectorAll("#contextTierGroup .tier-btn").forEach((b) => { b.disabled = false; });
     }
   }
 
@@ -832,6 +893,11 @@
       renderServingView();
     } else if (view === "tools") {
       loadToolsConfig();
+    } else if (view === "eval" && window.OmniEval) {
+      window.OmniEval.onEnter();
+    }
+    if (view !== "eval" && window.OmniEval) {
+      window.OmniEval.onLeave();
     }
   }
 
@@ -842,6 +908,10 @@
     { label: "切换至：本地模型库", kbd: "Ctrl+3", run: () => switchView("models") },
     { label: "切换至：API 接入指南", kbd: "Ctrl+4", run: () => switchView("serving") },
     { label: "切换至：工具与 MCP", kbd: "Ctrl+5", run: () => switchView("tools") },
+    { label: "切换至：模型效果评估", kbd: "Ctrl+6", run: () => switchView("eval") },
+    { label: "切换最大 Token 档位：低 100K", kbd: "100K", run: () => switchContextTier("low") },
+    { label: "切换最大 Token 档位：中 200K", kbd: "200K", run: () => switchContextTier("medium") },
+    { label: "切换最大 Token 档位：高 1M", kbd: "1M", run: () => switchContextTier("high") },
     { label: "打开/关闭 推理参数抽屉", kbd: "⚙", run: () => { switchView("chat"); $("samplingDrawer").classList.toggle("open"); } },
     { label: "打开/关闭 实时预览面板", kbd: "▣", run: () => { switchView("chat"); $("artifactPanel").classList.toggle("open"); } },
     { label: "切换 深色 / 浅色 主题", kbd: "🌓", run: () => applyTheme(document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light") },
@@ -891,11 +961,14 @@
       sendMessage();
     },
     switchModel,
+    switchContextTier,
     removeMcp: (idx) => {
       state.toolsConfig.mcp_servers.splice(idx, 1);
       renderMcpTable();
       saveToolsConfig();
     },
+    toast,
+    reloadHealth: loadHealth,
   };
 
   function bindEvents() {
@@ -914,6 +987,10 @@
     $("newChatBtn").onclick = createSession;
     $("sessionSearch").oninput = (e) => { state.searchQuery = e.target.value; renderSessions(); };
     $("modelSelect").onchange = (e) => switchModel(e.target.value);
+    $("contextTierSelect").onchange = (e) => switchContextTier(e.target.value);
+    document.querySelectorAll("#contextTierGroup .tier-btn").forEach((btn) => {
+      btn.onclick = () => switchContextTier(btn.dataset.tier);
+    });
 
     $("toggleSamplingBtn").onclick = () => {
       $("artifactPanel").classList.remove("open");
@@ -938,7 +1015,6 @@
       a.click();
     };
 
-    $("maxTokens").oninput = (e) => { $("maxTokensVal").textContent = e.target.value; };
     $("tempSlider").oninput = (e) => { $("tempVal").textContent = Number(e.target.value).toFixed(2); };
     $("topPSlider").oninput = (e) => { $("topPVal").textContent = Number(e.target.value).toFixed(2); };
     $("saveSystemPromptBtn").onclick = saveToolsConfig;
@@ -1012,9 +1088,9 @@
         $("paletteModal").classList.contains("open") ? closePalette() : openPalette();
       } else if (e.key === "Escape") {
         closePalette();
-      } else if ((e.ctrlKey || e.metaKey) && ["1", "2", "3", "4", "5"].includes(e.key)) {
+      } else if ((e.ctrlKey || e.metaKey) && ["1", "2", "3", "4", "5", "6"].includes(e.key)) {
         e.preventDefault();
-        const map = { "1": "chat", "2": "monitor", "3": "models", "4": "serving", "5": "tools" };
+        const map = { "1": "chat", "2": "monitor", "3": "models", "4": "serving", "5": "tools", "6": "eval" };
         switchView(map[e.key]);
       }
     });

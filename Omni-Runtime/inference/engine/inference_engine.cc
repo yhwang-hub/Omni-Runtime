@@ -72,6 +72,15 @@ bool InferenceEngine::ValidateRequest(const ModelRequest &request) {
                                       : "generation image does not exist"));
     return true;
   }
+  if (const auto *const logits_eval = std::get_if<LogitsEvalRequest>(&request)) {
+    OMNI_RETURN_VAL_IF(model_->descriptor().task != ModelTask::kTextGeneration,
+                       SetError("model does not support logits evaluation"));
+    OMNI_RETURN_VAL_IF(logits_eval->text.empty() && logits_eval->token_ids.empty(),
+                       SetError("logits evaluation input is empty"));
+    OMNI_RETURN_VAL_IF(logits_eval->eval_start_index < 0,
+                       SetError("logits evaluation start index is negative"));
+    return true;
+  }
   const auto &action = std::get<ActionRequest>(request);
   OMNI_RETURN_VAL_IF(model_->descriptor().task != ModelTask::kActionPrediction,
                      SetError("model does not support action prediction"));
@@ -87,17 +96,29 @@ bool InferenceEngine::Execute(const ModelRequest &request, ModelResult *const re
   OMNI_RETURN_VAL_IF_LOG(!guard.IsAcquired(), false, ERROR,
                          (std::holds_alternative<GenerationRequest>(request)
                               ? "Cannot reenter generation from a stream callback"
-                              : "Cannot reenter action execution"));
+                              : (std::holds_alternative<LogitsEvalRequest>(request)
+                                     ? "Cannot reenter logits evaluation from a callback"
+                                     : "Cannot reenter action execution")));
   OMNI_RETURN_VAL_IF(result == nullptr, SetError("model result is null"));
   OMNI_RETURN_VAL_IF(!is_initialized_ || model_ == nullptr,
                      SetError("pipeline is not initialized"));
   error_message_.clear();
   OMNI_RETURN_VAL_IF(!ValidateRequest(request), false);
   const bool is_generation = std::holds_alternative<GenerationRequest>(request);
-  *result = is_generation ? ModelResult(GenerationResult{}) : ModelResult(ActionResult{});
+  const bool is_logits_eval = std::holds_alternative<LogitsEvalRequest>(request);
+  if (is_generation) {
+    *result = ModelResult(GenerationResult{});
+  } else if (is_logits_eval) {
+    *result = ModelResult(LogitsEvalResult{});
+  } else {
+    *result = ModelResult(ActionResult{});
+  }
   OMNI_RETURN_VAL_IF(!executor_->Execute(request, result), SetError(executor_->error_message()));
-  OMNI_RETURN_VAL_IF(is_generation != std::holds_alternative<GenerationResult>(*result),
-                     SetError("model returned an incompatible result type"));
+  const bool is_compatible =
+      (is_generation && std::holds_alternative<GenerationResult>(*result)) ||
+      (is_logits_eval && std::holds_alternative<LogitsEvalResult>(*result)) ||
+      (!is_generation && !is_logits_eval && std::holds_alternative<ActionResult>(*result));
+  OMNI_RETURN_VAL_IF(!is_compatible, SetError("model returned an incompatible result type"));
   if (const auto *const action = std::get_if<ActionResult>(result)) {
     OMNI_RETURN_VAL_IF(
         action->horizon != std::get<ActionRequest>(request).horizon || action->action_size <= 0 ||
@@ -114,6 +135,15 @@ bool InferenceEngine::Generate(const GenerationRequest &request, GenerationResul
   ModelResult output;
   OMNI_RETURN_VAL_IF(!Execute(ModelRequest(request), &output), false);
   *result = std::move(std::get<GenerationResult>(output));
+  return true;
+}
+
+bool InferenceEngine::EvaluateLogits(const LogitsEvalRequest &request,
+                                     LogitsEvalResult *const result) {
+  OMNI_RETURN_VAL_IF(result == nullptr, Execute(ModelRequest(request), nullptr));
+  ModelResult output;
+  OMNI_RETURN_VAL_IF(!Execute(ModelRequest(request), &output), false);
+  *result = std::move(std::get<LogitsEvalResult>(output));
   return true;
 }
 

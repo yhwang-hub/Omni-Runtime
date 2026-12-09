@@ -23,7 +23,9 @@ bool RegisterBuiltinModels(ModelRegistry *const registry) {
                          !registry->Register("qwen35", qwen35) ||
                          !registry->Register("qwen4", qwen4) ||
                          !registry->Register("qwen4_35b_a3b_nvfp4", qwen4) ||
-                         !registry->Register("qwen4-35b-A3B-nvfp4", qwen4),
+                         !registry->Register("qwen4-35b-A3B-nvfp4", qwen4) ||
+                         !registry->Register("qwen4_35b_a3b_fp8", qwen4) ||
+                         !registry->Register("qwen4-35b-A3B-fp8", qwen4),
                      false);
   return true;
 }

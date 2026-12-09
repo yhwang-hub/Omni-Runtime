@@ -28,6 +28,9 @@ public:
 private:
   static constexpr int32_t kPrefillBatchTokens = 512;
   static constexpr int32_t kMaxVerifyTokens = 8;
+  static constexpr size_t kMaxPrefixCheckpoints = 4U;
+  static constexpr size_t kMaxVisionPlanCacheEntries = 8U;
+  static constexpr int32_t kDefaultMaxVisionMergedTokens = 3072;
 
   struct LayerState final {
     memory::BufferPtr key;
@@ -50,13 +53,36 @@ private:
     memory::BufferPtr verify_ple_conv_in;
   };
 
+  struct PrefixCheckpoint final {
+    std::vector<int32_t> tokens;
+    std::string image_path;
+    int32_t next_rope_position = 0;
+    std::vector<int32_t> ple_history;
+    std::vector<memory::BufferPtr> conv_states;
+    std::vector<memory::BufferPtr> recurrent_states;
+    std::vector<memory::BufferPtr> ple_conv_states;
+    std::vector<memory::BufferPtr> qsa_pending_keys;
+    std::vector<memory::BufferPtr> qsa_pending_positions;
+    DFlash2Drafter::StateSnapshot dflash2_snapshot;
+    bool has_dflash2 = false;
+  };
+
   struct RequestState final {
     std::vector<LayerState> layers;
     int32_t used_token_count = 0;
     int32_t next_rope_position = 0;
     int32_t last_verify_count = 0;
+    int32_t pending_token_id = -1;
+    std::vector<int32_t> cached_tokens;
     std::vector<int32_t> pending_verify_tokens;
     std::vector<int32_t> ple_history_host;
+    std::string cached_image_path;
+    int32_t cached_image_tokens = 0;
+    int32_t cached_image_grid_height = 0;
+    int32_t cached_image_grid_width = 0;
+    ImageSize cached_input_image_size;
+    ImageSize cached_resized_image_size;
+    std::vector<PrefixCheckpoint> checkpoints;
   };
 
   struct VisionPlanKey final {
@@ -72,6 +98,11 @@ private:
     }
   };
 
+  struct VisionPlanEntry final {
+    VisionPlanKey key;
+    std::unique_ptr<backend::ExecutionPlan> plan;
+  };
+
   struct ExecutionContext final {
     std::shared_ptr<backend::Backend> backend;
     std::unique_ptr<backend::EventTimer> timer;
@@ -80,15 +111,19 @@ private:
     std::unique_ptr<backend::ExecutionPlan> decode_plan;
     std::array<std::unique_ptr<backend::ExecutionPlan>, kMaxVerifyTokens + 1> verify_plans;
     std::array<std::unique_ptr<backend::ExecutionPlan>, kMaxVerifyTokens> replay_plans;
-    VisionPlanKey vision_plan_key;
-    std::unique_ptr<backend::ExecutionPlan> vision_plan;
+    std::vector<VisionPlanEntry> vision_plan_cache;
     std::unique_ptr<DFlash2Drafter> dflash2;
   };
 
   bool RunDecodeStep(int32_t *const token, double *const elapsed_ms);
+  bool EvaluateLogits(const LogitsEvalRequest &request, LogitsEvalResult *const output);
   bool RunVerifyStep(const std::vector<int32_t> &input_tokens,
                      std::vector<int32_t> *const predictions, double *const elapsed_ms);
   bool CommitVerifyStep(const int32_t accepted_step_count, const int32_t next_token);
+  bool AdvancePleHistory(const int32_t *const consumed_tokens, const int32_t count);
+  bool SavePrefixCheckpoint(const std::vector<int32_t> &tokens, const std::string &image_path,
+                            const int32_t next_rope_position);
+  bool RestorePrefixCheckpoint(const PrefixCheckpoint &checkpoint);
   bool PrepareVerifyPlan(const int32_t token_count);
   bool PrepareReplayPlan(const int32_t step_count);
   bool BackupRecurrentStates();

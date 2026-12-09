@@ -60,7 +60,8 @@ bool Qwen3VLExecutor::AllocateWorkspaces() {
   const qwen3::Qwen3VisionConfig &vision = model_.data().vision_config;
   LanguageWorkspaces &l = context_->language_workspaces;
   VisionWorkspaces &v = context_->vision_workspaces;
-  const size_t vision_count = count * vision.merge_size * vision.merge_size;
+  const size_t vision_capacity = std::min<size_t>(count, 3072U);
+  const size_t vision_count = vision_capacity * vision.merge_size * vision.merge_size;
   const size_t hidden_count = vision_count * vision.hidden_size;
   const std::pair<memory::BufferPtr *, size_t> buffers[] = {
       {&state_.decode_cache_position, sizeof(int32_t)},
@@ -97,7 +98,7 @@ bool Qwen3VLExecutor::AllocateWorkspaces() {
       {&v.feed_forward, vision_count *
                             std::max(vision.feed_forward_size, vision.merged_hidden_size()) *
                             element_size},
-      {&v.embedding, count * vision.projection_size * element_size},
+      {&v.embedding, vision_capacity * vision.projection_size * element_size},
   };
   for (const auto &entry : buffers) {
     OMNI_RETURN_VAL_IF(!memory::AllocateDeviceBuffer(model_.data().backend, entry.second,
@@ -106,9 +107,10 @@ bool Qwen3VLExecutor::AllocateWorkspaces() {
   }
   v.deepstack.resize(vision.deepstack_layers.size());
   for (memory::BufferPtr &buffer : v.deepstack) {
-    OMNI_RETURN_VAL_IF(!memory::AllocateDeviceBuffer(model_.data().backend,
-                                                     count * vision.projection_size * element_size,
-                                                     &context_->gpu_memory_bytes, &buffer),
+    OMNI_RETURN_VAL_IF(!memory::AllocateDeviceBuffer(
+                           model_.data().backend,
+                           vision_capacity * vision.projection_size * element_size,
+                           &context_->gpu_memory_bytes, &buffer),
                        false);
   }
   return true;

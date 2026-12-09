@@ -21,11 +21,23 @@ bool HasStopSequence(const std::string &text, const std::vector<std::string> &st
   return false;
 }
 
+bool IsThinkingBudgetExceeded(const std::string &text, const int32_t generated_tokens,
+                              const int32_t thinking_budget_tokens) {
+  if (thinking_budget_tokens <= 0 || generated_tokens < thinking_budget_tokens) {
+    return false;
+  }
+  const size_t open_pos = text.find("<think>");
+  if (open_pos == std::string::npos) {
+    return false;
+  }
+  return text.find("</think>", open_pos + 7U) == std::string::npos;
+}
+
 bool EmitToken(const int32_t token, const int32_t vocabulary_size,
                const int32_t end_of_sequence_id, const int32_t end_of_text_id,
-               const std::vector<std::string> &stop_sequences, const Tokenizer &tokenizer,
-               TextStream *const stream, GenerationResult *const result, bool *const should_stop,
-               std::string *const error_message) {
+               const int32_t thinking_budget_tokens, const std::vector<std::string> &stop_sequences,
+               const Tokenizer &tokenizer, TextStream *const stream, GenerationResult *const result,
+               bool *const should_stop, std::string *const error_message) {
   OMNI_RETURN_VAL_IF(stream == nullptr || result == nullptr || should_stop == nullptr ||
                          error_message == nullptr,
                      false);
@@ -40,6 +52,12 @@ bool EmitToken(const int32_t token, const int32_t vocabulary_size,
   OMNI_RETURN_VAL_IF(!tokenizer.Decode({token}, &bytes),
                      (*error_message = tokenizer.error_message(), false));
   OMNI_RETURN_VAL_IF(!stream->Append(bytes), (*error_message = stream->error_message(), false));
+  if (IsThinkingBudgetExceeded(stream->text(), static_cast<int32_t>(result->generated_token_ids.size()),
+                               thinking_budget_tokens)) {
+    result->is_thinking_budget_reached = true;
+    *should_stop = true;
+    return true;
+  }
   *should_stop = stream->is_cancelled() || HasStopSequence(stream->text(), stop_sequences);
   return true;
 }
@@ -63,8 +81,8 @@ bool AutoregressiveRunner::Run(const GenerationRequest &request, const int32_t f
   for (int32_t index = 0; index < request.max_new_tokens; ++index) {
     bool should_stop = false;
     OMNI_RETURN_VAL_IF(!EmitToken(token, vocabulary_size, end_of_sequence_id, end_of_text_id,
-                                  request.stop_sequences, tokenizer, &stream, result, &should_stop,
-                                  error_message),
+                                  request.thinking_budget_tokens, request.stop_sequences, tokenizer,
+                                  &stream, result, &should_stop, error_message),
                        false);
     if (should_stop) {
       has_natural_stop = true;
@@ -130,11 +148,14 @@ bool AutoregressiveRunner::RunSpeculativeWithDrafter(
   std::vector<int32_t> predictions;
   int32_t current_token = first_token;
   bool has_natural_stop = false;
+  double ema_neural_accepted = 3.5;
+  int32_t neural_step_count = 0;
   while (static_cast<int32_t>(result->generated_token_ids.size()) < request.max_new_tokens) {
     bool should_stop = false;
     OMNI_RETURN_VAL_IF(!EmitToken(current_token, vocabulary_size, end_of_sequence_id,
-                                  end_of_text_id, request.stop_sequences, tokenizer, &stream,
-                                  result, &should_stop, error_message),
+                                  end_of_text_id, request.thinking_budget_tokens,
+                                  request.stop_sequences, tokenizer, &stream, result, &should_stop,
+                                  error_message),
                        false);
     OMNI_RETURN_VAL_IF(!drafter.AppendToken(current_token),
                        (*error_message = "failed to append token to speculative index", false));
@@ -156,13 +177,19 @@ bool AutoregressiveRunner::RunSpeculativeWithDrafter(
       OMNI_RETURN_VAL_IF(!drafter.Propose(max_draft, &drafts, &match_length),
                          (*error_message = "speculative draft proposal failed", false));
       if (draft_step) {
-        // When a neural drafter (e.g. DSpine) is active, only take zero-cost copy drafts on
-        // strong suffix matches (>= 8 tokens); otherwise invoke the neural drafter.
         if (match_length >= 8 && !drafts.empty()) {
           is_copy_draft = true;
         } else {
           drafts.clear();
-          OMNI_RETURN_VAL_IF(!draft_step(current_token, max_draft, &drafts, &draft_ms),
+          int32_t target_draft = max_draft;
+          if (neural_step_count >= 4) {
+            if (ema_neural_accepted < 1.2) {
+              target_draft = std::min(max_draft, 4);
+            } else if (ema_neural_accepted < 2.2) {
+              target_draft = std::min(max_draft, 5);
+            }
+          }
+          OMNI_RETURN_VAL_IF(!draft_step(current_token, target_draft, &drafts, &draft_ms),
                              (*error_message = "neural draft proposal failed", false));
           result->draft_time_ms += draft_ms;
         }
@@ -205,6 +232,9 @@ bool AutoregressiveRunner::RunSpeculativeWithDrafter(
     if (is_copy_draft) {
       policy.ObserveStep(draft_count + 1, elapsed_ms);
       policy.ObserveOutcome(match_length, draft_count, accepted);
+    } else if (draft_step) {
+      ema_neural_accepted = 0.75 * ema_neural_accepted + 0.25 * static_cast<double>(accepted);
+      ++neural_step_count;
     }
     result->decode_time_ms += draft_ms + elapsed_ms;
     result->speculative_draft_count += draft_count;
@@ -215,8 +245,9 @@ bool AutoregressiveRunner::RunSpeculativeWithDrafter(
       const int32_t accepted_token = drafts[static_cast<size_t>(index)];
       bool stop_here = false;
       OMNI_RETURN_VAL_IF(!EmitToken(accepted_token, vocabulary_size, end_of_sequence_id,
-                                    end_of_text_id, request.stop_sequences, tokenizer, &stream,
-                                    result, &stop_here, error_message),
+                                    end_of_text_id, request.thinking_budget_tokens,
+                                    request.stop_sequences, tokenizer, &stream, result, &stop_here,
+                                    error_message),
                          false);
       OMNI_RETURN_VAL_IF(!drafter.AppendToken(accepted_token),
                          (*error_message = "failed to append accepted token", false));

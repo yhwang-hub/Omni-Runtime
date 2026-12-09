@@ -28,6 +28,7 @@ cc_library(
         "//Omni-Runtime/inference:inference",
         "//Omni-Runtime/inference:operator_graph",
         "//Omni-Runtime/inference/common/inference_config:inference_config",
+        "//Omni-Runtime/inference/common/logits_eval:logits_eval",
         "//Omni-Runtime/memory:memory",
         "//Omni-Runtime/inference:weight_loader",
         "//Omni-Runtime/models:model",

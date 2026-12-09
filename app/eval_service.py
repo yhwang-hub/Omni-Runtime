@@ -1,0 +1,1545 @@
+#!/usr/bin/env python3
+"""Unified Model Evaluation Service for Omni-Runtime Web Workbench.
+
+Provides:
+- EvalManager: async job orchestration, progress/log streaming, persistent reports
+- Resident C++ daemon PPL / long-context position-bucket PPL / KLD quantization fidelity
+- Native engine lossless A/B checks (Speculative decoding & Multi-turn Prefix Cache)
+- EvalScope worker mode (--worker) for Text + Single-Image VLM benchmarks, thinking health
+  metrics (truncation rate, repetition loop rate), and Bad Case extraction.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter, deque
+import datetime
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+
+
+DEFAULT_VENV_DIR = Path(os.environ.get("OMNI_EVAL_VENV", str(Path.home() / ".cache" / "omni-runtime" / "eval-venv")))
+DEFAULT_WIKITEXT_PATH = Path.home() / ".cache" / "omni-runtime" / "eval_data" / "wikitext2_test.txt"
+DEFAULT_EVAL_STORE = Path.home() / ".cache" / "omni-runtime" / "app_data" / "evaluations"
+
+TEXT_BENCHMARKS: List[Dict[str, str]] = [
+    {"id": "gsm8k", "name": "GSM8K", "category": "数学推理"},
+    {"id": "math_500", "name": "MATH-500", "category": "竞赛数学"},
+    {"id": "mmlu_pro", "name": "MMLU-Pro", "category": "综合知识"},
+    {"id": "ceval", "name": "C-Eval", "category": "中文知识"},
+    {"id": "ifeval", "name": "IFEval", "category": "指令遵循"},
+]
+
+VLM_BENCHMARKS: List[Dict[str, str]] = [
+    {"id": "mm_star", "name": "MMStar", "category": "视觉综合"},
+    {"id": "ocr_bench", "name": "OCRBench", "category": "细粒度 OCR"},
+    {"id": "ai2d", "name": "AI2D", "category": "图表理解"},
+    {"id": "real_world_qa", "name": "RealWorldQA", "category": "真实场景"},
+    {"id": "math_vista", "name": "MathVista", "category": "视觉数学"},
+    {"id": "hallusion_bench", "name": "HallusionBench", "category": "视觉幻觉"},
+]
+
+# EvalScope applies `limit` per subset; we normalize target total samples per dataset using these subset counts.
+DATASET_SUBSET_COUNTS: Dict[str, int] = {
+    "gsm8k": 1,
+    "math_500": 5,
+    "mmlu_pro": 14,
+    "ceval": 52,
+    "ifeval": 1,
+    "mm_star": 6,
+    "ocr_bench": 10,
+    "ai2d": 1,
+    "real_world_qa": 1,
+    "math_vista": 1,
+    "hallusion_bench": 1,
+}
+
+DATASET_EXTRA_MODULES: Dict[str, Tuple[str, List[str]]] = {
+    "ifeval": ("evalscope[ifeval]", ["langdetect", "nltk"]),
+}
+
+
+def compute_per_subset_limit(dataset: str, target_total_limit: int) -> int:
+    """Converts a per-dataset target sample budget into EvalScope's per-subset limit."""
+    subsets = DATASET_SUBSET_COUNTS.get(dataset, 1)
+    if subsets <= 1:
+        return max(1, target_total_limit)
+    return max(1, int(round(target_total_limit / subsets)))
+
+EVAL_PRESETS: Dict[str, Dict[str, Any]] = {
+    "ppl_only": {
+        "name": "底层数值体检 (PPL / 长上下文 / KLD)",
+        "description": "秒级运行 WikiText-2 短窗 PPL、长上下文位置分桶 PPL，以及可选参考模型 KLD 量化对比。",
+        "enable_ppl": True,
+        "ppl_windows": 8,
+        "enable_long_ppl": True,
+        "long_context_size": 2048,
+        "long_bucket_size": 512,
+        "enable_spec_ab": True,
+        "enable_cache_ab": True,
+        "text_datasets": [],
+        "vlm_datasets": [],
+        "limit": 5,
+        "max_tokens": 2048,
+    },
+    "quick": {
+        "name": "快速全维体检 (~3-5 分钟)",
+        "description": "覆盖 PPL + 长上下文分桶 + 投机/缓存无损 A/B + 核心纯文本与单图 VLM 小样本冒烟。",
+        "enable_ppl": True,
+        "ppl_windows": 4,
+        "enable_long_ppl": True,
+        "long_context_size": 2048,
+        "long_bucket_size": 512,
+        "enable_spec_ab": True,
+        "enable_cache_ab": True,
+        "text_datasets": ["gsm8k", "ifeval"],
+        "vlm_datasets": ["mm_star", "ocr_bench"],
+        "limit": 3,
+        "max_tokens": 3072,
+    },
+    "standard": {
+        "name": "标准全面评估 (全维度基线)",
+        "description": "16 窗 PPL + 4K 长上下文分桶 + 投机/缓存 A/B + 全量纯文本 & 单图 VLM 基准（含幻觉）。",
+        "enable_ppl": True,
+        "ppl_windows": 16,
+        "enable_long_ppl": True,
+        "long_context_size": 4096,
+        "long_bucket_size": 1024,
+        "enable_spec_ab": True,
+        "enable_cache_ab": True,
+        "text_datasets": ["gsm8k", "math_500", "mmlu_pro", "ceval", "ifeval"],
+        "vlm_datasets": ["mm_star", "ocr_bench", "ai2d", "real_world_qa", "math_vista", "hallusion_bench"],
+        "limit": 30,
+        "max_tokens": 4096,
+    },
+}
+
+SPEC_AB_PROMPTS: List[Tuple[str, str]] = [
+    ("数学推理", "分步计算：一个长方形长为 19 米、宽为 24 米，它的面积和周长各是多少？"),
+    ("逻辑与常识", "用三点简明概括 TCP 与 UDP 协议的核心区别。"),
+]
+
+CACHE_AB_TURNS: List[str] = [
+    "请记住以下设定：项目代号为 Atlas-7，主频为 2400MHz，采用 4-bit 量化方案。请简短确认。",
+    "刚才提到的项目代号和主频分别是什么？请用一句话回答。",
+    "基于前面的设定，如果将该量化位宽翻倍，会变成多少 bit？只回答数字和单位。",
+]
+
+
+def _word_f1(candidate: str, reference: str) -> float:
+    cand_tokens = re.findall(r"[a-zA-Z0-9]+|[\u4e00-\u9fff]", candidate.lower())
+    ref_tokens = re.findall(r"[a-zA-Z0-9]+|[\u4e00-\u9fff]", reference.lower())
+    if not cand_tokens and not ref_tokens:
+        return 1.0
+    if not cand_tokens or not ref_tokens:
+        return 0.0
+    common = sum((Counter(cand_tokens) & Counter(ref_tokens)).values())
+    if common == 0:
+        return 0.0
+    prec = common / len(cand_tokens)
+    rec = common / len(ref_tokens)
+    return 2.0 * prec * rec / (prec + rec)
+
+
+def has_repetition_loop(text: str) -> bool:
+    """Detects degenerate n-gram repetition loops matching C++ InferenceEvaluator semantics."""
+    tokens = re.findall(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]|[^\s\w]", text)
+    for ngram_size, max_repeats in ((8, 4), (16, 3)):
+        total = len(tokens)
+        if total < ngram_size * max_repeats:
+            continue
+        for start in range(0, total - ngram_size * max_repeats + 1):
+            pattern = tokens[start : start + ngram_size]
+            repeats = 1
+            pos = start + ngram_size
+            while pos + ngram_size <= total and tokens[pos : pos + ngram_size] == pattern:
+                repeats += 1
+                pos += ngram_size
+                if repeats >= max_repeats:
+                    return True
+    return False
+
+
+def _strip_think_for_compare(text: str) -> str:
+    idx = text.find("</think>")
+    if idx != -1:
+        return text[idx + len("</think>") :].strip()
+    return text.strip()
+
+
+def _venv_python() -> Optional[Path]:
+    candidate = DEFAULT_VENV_DIR / "bin" / "python"
+    return candidate if candidate.is_file() else None
+
+
+def _has_evalscope() -> bool:
+    py = _venv_python()
+    if py is None:
+        return False
+    try:
+        res = subprocess.run(
+            [str(py), "-c", "import evalscope"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _check_dataset_dependencies(datasets: List[str]) -> Optional[str]:
+    """Preflight checks optional Python packages required by selected EvalScope datasets."""
+    if not datasets:
+        return None
+    py = _venv_python()
+    if py is None or not _has_evalscope():
+        return (
+            f"EvalScope environment not ready at {DEFAULT_VENV_DIR}. "
+            "Run './script/run_eval.sh setup' first."
+        )
+    required: Dict[str, str] = {}
+    for ds in datasets:
+        spec = DATASET_EXTRA_MODULES.get(ds)
+        if spec:
+            extra_name, mods = spec
+            for mod in mods:
+                required[mod] = extra_name
+    if not required:
+        return None
+    check_code = (
+        "import importlib.util, json; "
+        f"mods = {list(required.keys())!r}; "
+        "print(json.dumps([m for m in mods if importlib.util.find_spec(m) is None]))"
+    )
+    try:
+        out = subprocess.check_output([str(py), "-c", check_code], text=True, timeout=15).strip()
+        missing = json.loads(out) if out else []
+    except Exception as exc:
+        return f"依赖预检执行失败: {exc}"
+    if missing:
+        extras = sorted({required[m] for m in missing})
+        return (
+            f"所选数据集缺少依赖包 {', '.join(missing)}（需要 {', '.join(extras)}）。"
+            "请运行 './script/run_eval.sh setup' 或在 eval-venv 中补齐依赖后重试。"
+        )
+    return None
+
+
+def _resolve_corpus_path(project_root: Path, log_fn: Callable[[str], None]) -> Tuple[Path, str]:
+    if DEFAULT_WIKITEXT_PATH.is_file() and DEFAULT_WIKITEXT_PATH.stat().st_size > 1000:
+        return DEFAULT_WIKITEXT_PATH, "wikitext-2-raw-v1 (test)"
+    py = _venv_python()
+    if py is not None:
+        log_fn("缓存中未找到 WikiText-2 语料，尝试自动下载 wikitext-2-raw-v1 (test)...")
+        dl_code = (
+            "import os; from pathlib import Path; from datasets import load_dataset; "
+            "os.environ.setdefault('HF_ENDPOINT', 'https://hf-mirror.com'); "
+            f"out = Path({str(DEFAULT_WIKITEXT_PATH)!r}); out.parent.mkdir(parents=True, exist_ok=True); "
+            "ds = load_dataset('Salesforce/wikitext', 'wikitext-2-raw-v1', split='test'); "
+            "out.write_text('\\n'.join(r['text'] for r in ds if r.get('text') is not None), encoding='utf-8')"
+        )
+        try:
+            subprocess.run([str(py), "-c", dl_code], check=True, timeout=120, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if DEFAULT_WIKITEXT_PATH.is_file() and DEFAULT_WIKITEXT_PATH.stat().st_size > 1000:
+                return DEFAULT_WIKITEXT_PATH, "wikitext-2-raw-v1 (test)"
+        except Exception as exc:
+            log_fn(f"下载 WikiText-2 失败 ({exc})，将回退至本地技术文档语料。")
+    fallback = project_root / "docs" / "omni_runtime_architecture_technical_report.md"
+    if fallback.is_file():
+        return fallback, fallback.name
+    return project_root / "README.md", "README.md"
+
+
+def build_evaluation_summary(run: Dict[str, Any]) -> Dict[str, Any]:
+    """Synthesizes human-readable verdict, per-dimension diagnoses, highlights, and advisories."""
+    cfg = run.get("config") or {}
+    res = run.get("results") or {}
+    overall = res.get("overall") or {}
+    ppl = res.get("ppl")
+    long_ppl = res.get("long_context_ppl")
+    mech = res.get("mechanism_ab") or {}
+    benchmarks: List[Dict[str, Any]] = res.get("benchmarks") or []
+
+    dimensions: List[Dict[str, str]] = []
+    highlights: List[str] = []
+    warnings: List[str] = []
+    severe_issues = 0
+    minor_issues = 0
+
+    # 1. Language modeling & quantization fidelity (PPL / KLD)
+    if ppl:
+        ppl_val = float(ppl.get("perplexity", 0.0))
+        top1 = float(ppl.get("top1_accuracy", 0.0)) * 100.0
+        wins = int(ppl.get("windows", 0))
+        if ppl_val <= 0.0 or ppl_val > 25.0:
+            lvl = "err"
+            severe_issues += 1
+            verdict = f"PPL 异常偏高 ({ppl_val:.2f})，需重点排查权重转换、缩放因子或算子精度。"
+            warnings.append(verdict)
+        elif ppl_val <= 9.0:
+            lvl = "ok"
+            verdict = f"语言建模健康（PPL={ppl_val:.4f}，Next-Token Top-1={top1:.2f}%，吞吐 {ppl.get('scored_tok_per_sec', 0.0):.1f} tok/s）。"
+            highlights.append(f"基础语言建模表现稳健（PPL {ppl_val:.4f}，Top-1 {top1:.2f}%）")
+        else:
+            lvl = "warn"
+            minor_issues += 1
+            verdict = f"PPL 偏高 ({ppl_val:.4f})，建议扩大窗口或与更高精度参考模型做 KLD 对照。"
+            warnings.append(verdict)
+
+        if ppl.get("has_kld"):
+            kld = float(ppl.get("mean_kld_nats", 0.0))
+            dppl = float(ppl.get("delta_ppl_pct", 0.0))
+            t1a = float(ppl.get("top1_agreement", 0.0)) * 100.0
+            t5a = float(ppl.get("top5_agreement", 0.0)) * 100.0
+            if kld <= 0.05 and abs(dppl) <= 1.0:
+                kld_note = f"相对 {cfg.get('ref_model', '参考模型')} 几乎无损（KLD={kld:.5f} nats，Delta PPL={dppl:+.2f}%，Top-1 一致 {t1a:.1f}%）。"
+                highlights.append(f"量化保真度优秀（Mean KLD {kld:.5f} nats，Top-5 一致 {t5a:.1f}%）")
+            elif kld <= 0.15 and dppl <= 3.0:
+                kld_note = f"处于正常 4-bit 量化保真区间（KLD={kld:.5f} nats，Delta PPL={dppl:+.2f}%，Top-1/Top-5 一致 {t1a:.1f}%/{t5a:.1f}%）。"
+                highlights.append(f"量化损失可控（Delta PPL {dppl:+.2f}%，Top-5 一致 {t5a:.1f}%）")
+            else:
+                lvl = "err" if kld > 0.30 or dppl > 5.0 else "warn"
+                if lvl == "err":
+                    severe_issues += 1
+                else:
+                    minor_issues += 1
+                kld_note = f"相对 {cfg.get('ref_model', '参考模型')} 偏离较大（KLD={kld:.5f} nats，Delta PPL={dppl:+.2f}%，Top-1 一致 {t1a:.1f}%），建议核查量化缩放与关键层精度。"
+                warnings.append(kld_note)
+            verdict = f"{verdict} {kld_note}"
+
+        if wins > 0 and wins <= 4:
+            warnings.append(f"当前 PPL 仅采样 {wins} 个窗口（标准误 ±{ppl.get('perplexity_se', 0.0):.2f}），作为正式发布基线建议增至 16 窗以上。")
+        dimensions.append({"name": "底层语言建模 / 量化", "level": lvl, "detail": verdict})
+
+    # 2. Long-context bucket stability
+    buckets = (long_ppl or {}).get("position_buckets") or []
+    if len(buckets) >= 2:
+        first_ppl = float(buckets[0]["perplexity"])
+        last_ppl = float(buckets[-1]["perplexity"])
+        min_ppl = min(float(b["perplexity"]) for b in buckets)
+        ctx = int(long_ppl.get("context_size_tokens", 0))
+        if last_ppl > first_ppl * 1.5 and last_ppl > 15.0:
+            lvl = "err"
+            severe_issues += 1
+            detail = f"{ctx}-token 尾段 PPL ({last_ppl:.2f}) 显著高于首段 ({first_ppl:.2f})，存在长上下文状态衰减或位置编码异常风险。"
+            warnings.append(detail)
+        elif last_ppl <= first_ppl * 1.15:
+            lvl = "ok"
+            detail = f"{ctx}-token 长上下文状态平稳（首桶 {first_ppl:.2f} → 最低 {min_ppl:.2f} → 尾桶 {last_ppl:.2f}），未见明显 GDN/QSA 遗忘或精度崩塌。"
+            highlights.append(f"{ctx}-token 长上下文位置 PPL 平稳（首桶 {first_ppl:.2f} → 尾桶 {last_ppl:.2f}）")
+        else:
+            lvl = "warn"
+            minor_issues += 1
+            detail = f"{ctx}-token 尾桶 PPL ({last_ppl:.2f}) 略高于首桶 ({first_ppl:.2f})，建议用 4K/8K 多窗口进一步复测。"
+            warnings.append(detail)
+        dimensions.append({"name": "长上下文稳定性", "level": lvl, "detail": detail})
+
+    # 3. Engine mechanism A/B (Speculative + Prefix Cache)
+    if mech.get("speculative") or mech.get("prefix_cache"):
+        parts: List[str] = []
+        lvl = "ok"
+        sp = mech.get("speculative")
+        if sp:
+            f1 = float(sp.get("avg_word_f1", 0.0))
+            spd = float(sp.get("speedup", 1.0))
+            tau = float(sp.get("avg_tau", 1.0))
+            if f1 >= 0.85 and spd >= 1.2:
+                parts.append(f"投机解码提速 {spd:.2f}x（τ={tau:.2f}），语义高度一致（WordF1={f1:.4f}）")
+                highlights.append(f"投机解码加速 {spd:.2f}x（{sp['base_tps']:.1f} → {sp['spec_tps']:.1f} tok/s，τ={tau:.2f}）")
+            elif f1 >= 0.70:
+                lvl = "warn"
+                minor_issues += 1
+                parts.append(f"投机解码提速 {spd:.2f}x（τ={tau:.2f}），但存在少量数值/措辞分歧（精确一致 {sp['exact_match_rate'] * 100:.0f}%，WordF1={f1:.4f}）")
+                warnings.append(f"投机解码 A/B 存在轻微输出分歧（WordF1={f1:.4f}，精确一致 {sp['exact_match_rate'] * 100:.0f}%），通常源于 Verify 批算子与单步 Decode 浮点舍入差异。")
+            else:
+                lvl = "err"
+                severe_issues += 1
+                parts.append(f"投机解码一致性偏低（WordF1={f1:.4f}），需检查草稿验证或状态回滚逻辑")
+                warnings.append(f"投机解码 A/B 一致性偏低（WordF1={f1:.4f}），请重点核查状态回滚。")
+        pc = mech.get("prefix_cache")
+        if pc:
+            f1 = float(pc.get("avg_word_f1", 0.0))
+            cached_toks = int(pc.get("cached_prefix_tokens", 0))
+            if cached_toks == 0:
+                if lvl == "ok":
+                    lvl = "warn"
+                parts.append(f"多轮 Prefix Cache 未产生缓存命中（cached_tokens=0，WordF1={f1:.4f}）")
+                warnings.append("多轮 Prefix Cache 测试中 cached_prefix_tokens=0（该模型架构当前未启用跨轮前缀复用，可作为后续优化方向）。")
+            elif f1 >= 0.90:
+                parts.append(f"多轮 Prefix Cache 命中 {cached_toks} tok 且输出高度一致（WordF1={f1:.4f}）")
+                highlights.append(f"多轮 Prefix Cache 有效命中 {cached_toks} tok（WordF1={f1:.4f}）")
+            else:
+                lvl = "warn"
+                minor_issues += 1
+                parts.append(f"多轮 Prefix Cache 命中 {cached_toks} tok，但回复一致性偏低（WordF1={f1:.4f}）")
+                warnings.append(f"多轮 Prefix Cache A/B 一致性偏低（WordF1={f1:.4f}），建议检查多轮状态恢复。")
+        dimensions.append({"name": "引擎机制无损回归", "level": lvl, "detail": "；".join(parts) + "。"})
+
+    # 4. Task benchmarks (Text & VLM)
+    if benchmarks:
+        ok_benches = [
+            b for b in benchmarks
+            if b.get("status", "ok") != "failed" and isinstance(b.get("score"), (int, float))
+        ]
+        failed_benches = [b for b in benchmarks if b.get("status") == "failed"]
+        if failed_benches:
+            names = ", ".join(b.get("dataset", "?") for b in failed_benches)
+            minor_issues += len(failed_benches)
+            warnings.append(f"有 {len(failed_benches)} 项基准执行失败（{names}），其余基准已继续完成，可在下方明细查看报错。")
+
+        if ok_benches:
+            text_avg = overall.get("text_avg_score")
+            vlm_avg = overall.get("vlm_avg_score")
+            ov_score = overall.get("overall_score", 0.0)
+            best = max(ok_benches, key=lambda b: float(b.get("score", 0.0)))
+            worst = min(ok_benches, key=lambda b: float(b.get("score", 0.0)))
+            total_n = sum(int(b.get("n_samples", 0)) for b in ok_benches)
+            if ov_score >= 0.75:
+                lvl = "warn" if failed_benches else "ok"
+                highlights.append(f"任务综合均分达到 {ov_score * 100:.2f}%（最优项 {best['dataset']} {best['score'] * 100:.1f}%）")
+            elif ov_score >= 0.50:
+                lvl = "warn"
+                minor_issues += 1
+            else:
+                lvl = "err"
+                severe_issues += 1
+                warnings.append(f"任务综合得分偏低（{ov_score * 100:.2f}%），请点开 {worst['dataset']} Bad Cases 核查失分原因。")
+
+            seg = []
+            if text_avg is not None:
+                seg.append(f"纯文本均分 {text_avg * 100:.2f}%")
+            if vlm_avg is not None:
+                seg.append(f"多模态均分 {vlm_avg * 100:.2f}%")
+            detail = (
+                f"共完成 {len(ok_benches)}/{len(benchmarks)} 项基准（{total_n} 样本）：{'，'.join(seg)}；"
+                f"最高 {best['dataset']} ({best['score'] * 100:.1f}%)，最低 {worst['dataset']} ({worst['score'] * 100:.1f}%)。"
+            )
+            if total_n < 30:
+                warnings.append(f"当前任务基准总样本量仅 {total_n} 条（冒烟规模），正式对比模型优劣建议将 limit 提升至 30~100。")
+            dimensions.append({"name": "任务能力表现", "level": lvl, "detail": detail})
+
+            # 5. Thinking & generation health
+            trunc = float(overall.get("truncation_rate", 0.0))
+            loop = float(overall.get("repetition_loop_rate", 0.0))
+            tps = float(overall.get("avg_output_tps", 0.0))
+            if loop > 0.05 or trunc > 0.25:
+                hlvl = "err"
+                severe_issues += 1
+                hdetail = f"生成健康度告警：思考截断率 {trunc * 100:.1f}%，复读循环率 {loop * 100:.1f}%，建议增大 max_tokens 或检查采样/量化稳定性。"
+                warnings.append(hdetail)
+            elif trunc > 0.05 or loop > 0.0:
+                hlvl = "warn"
+                minor_issues += 1
+                hdetail = f"少量样本出现截断或复读（截断率 {trunc * 100:.1f}%，复读率 {loop * 100:.1f}%），平均输出吞吐 {tps:.1f} tok/s。"
+                if trunc > 0.05:
+                    warnings.append(f"有 {trunc * 100:.1f}% 样本达到 max_tokens 上限，长推理场景建议开启思考预算收敛或调大 max_tokens。")
+                if loop > 0.0:
+                    warnings.append(f"有 {loop * 100:.1f}% 样本出现复读循环，建议结合轻量采样（temperature/presence_penalty）抑制重复。")
+            else:
+                hlvl = "ok"
+                hdetail = f"生成稳定性极佳：思考截断率 {trunc * 100:.1f}%、复读循环率 {loop * 100:.1f}%，平均输出吞吐 {tps:.1f} tok/s。"
+                highlights.append(
+                    f"思考链稳定性优秀（截断 {trunc * 100:.1f}%、复读 {loop * 100:.1f}%，均吞吐 {tps:.1f} tok/s）"
+                )
+            dimensions.append({"name": "思考与生成健康度", "level": hlvl, "detail": hdetail})
+        else:
+            severe_issues += 1
+            dimensions.append({"name": "任务能力表现", "level": "err", "detail": "所有所选任务基准均执行失败，请检查日志与依赖。"})
+
+    status = run.get("status", "")
+    if status == "failed":
+        grade, grade_level = "评估失败", "err"
+        headline = f"评估执行异常中断：{run.get('error') or '请查看运行日志排查原因。'}"
+    elif status == "cancelled":
+        grade, grade_level = "已中止（部分结果）", "warn"
+        headline = "评估被手动中止，以下结论仅基于已完成子项汇总。"
+    elif not dimensions:
+        grade, grade_level = "等待结果", "warn"
+        headline = "暂无已完成指标可供总结。"
+    elif severe_issues > 0:
+        grade, grade_level = "存在异常 · 需排查", "err"
+        headline = f"模型 {run.get('model')} 在 {severe_issues} 个核心维度存在明显异常，建议先根据下方风险项定位根因后再上线。"
+    elif minor_issues > 0:
+        grade, grade_level = "良好 · 可继续优化", "warn"
+        headline = f"模型 {run.get('model')} 整体推理链路健康可用，有 {minor_issues} 个细项值得关注或扩大样本进一步验证。"
+    else:
+        grade, grade_level = "优秀 · 表现稳健", "ok"
+        headline = f"模型 {run.get('model')} 在已测的 {len(dimensions)} 个维度全部表现健康，数值精度、任务效果与生成稳定性均达标。"
+
+    return {
+        "grade": grade,
+        "grade_level": grade_level,
+        "headline": headline,
+        "dimensions": dimensions,
+        "highlights": highlights,
+        "warnings": warnings,
+    }
+
+
+def render_markdown_report(run: Dict[str, Any]) -> str:
+    """Formats an evaluation run record as a clean Markdown report."""
+    cfg = run.get("config", {})
+    res = run.get("results", {})
+    summary = build_evaluation_summary(run)
+    lines = [
+        f"# Omni-Runtime 模型评估报告：{run.get('model', '-')}",
+        "",
+        f"- **综合结论**: **{summary['grade']}** — {summary['headline']}",
+        f"- **评估 ID**: `{run.get('id', '-')}`",
+        f"- **状态**: `{run.get('status', '-')}`",
+        f"- **开始时间**: {run.get('started_at_str', '-')}",
+        f"- **总耗时**: {run.get('duration_sec', 0.0):.1f} s",
+        f"- **预设模式**: `{cfg.get('preset', 'custom')}`",
+    ]
+    if cfg.get("ref_model"):
+        lines.append(f"- **参考量化模型 (KLD)**: `{cfg['ref_model']}`")
+    lines.append("")
+
+    if summary["dimensions"]:
+        lines += ["## 评估结论总结", ""]
+        icon_map = {"ok": "✅", "warn": "⚠️", "err": "❌"}
+        for d in summary["dimensions"]:
+            lines.append(f"- {icon_map.get(d['level'], '•')} **{d['name']}**：{d['detail']}")
+        if summary["warnings"]:
+            lines += ["", "### 关注项与建议", ""]
+            for w in summary["warnings"]:
+                lines.append(f"- {w}")
+        lines.append("")
+
+    overall = res.get("overall", {})
+    if overall:
+        lines += [
+            "## 综合摘要",
+            "",
+            "| 指标 | 数值 |",
+            "| --- | ---: |",
+        ]
+        if overall.get("text_avg_score") is not None:
+            lines.append(f"| 纯文本均分 | {overall['text_avg_score'] * 100:.2f}% |")
+        if overall.get("vlm_avg_score") is not None:
+            lines.append(f"| 多模态 VLM 均分 | {overall['vlm_avg_score'] * 100:.2f}% |")
+        if overall.get("ppl") is not None:
+            lines.append(f"| 困惑度 (PPL) | {overall['ppl']:.4f} |")
+        if overall.get("mean_kld_nats") is not None:
+            lines.append(f"| Mean KLD (vs Ref) | {overall['mean_kld_nats']:.5f} nats |")
+        if overall.get("truncation_rate") is not None:
+            lines.append(f"| 思考截断率 | {overall['truncation_rate'] * 100:.2f}% |")
+        if overall.get("repetition_loop_rate") is not None:
+            lines.append(f"| 复读循环率 | {overall['repetition_loop_rate'] * 100:.2f}% |")
+        lines.append("")
+
+    ppl = res.get("ppl")
+    if ppl:
+        lines += [
+            "## 底层语言建模与量化保真度 (PPL / KLD)",
+            "",
+            f"- 语料：`{ppl.get('corpus_label', '-')}` · 窗口：`{ppl.get('windows', 0)}` (context={ppl.get('context_size_tokens')}, stride={ppl.get('stride_tokens')}) · 评分 token：`{ppl.get('scored_tokens', 0)}`",
+            f"- **Perplexity**: `{ppl.get('perplexity', 0.0):.4f} ± {ppl.get('perplexity_se', 0.0):.4f}` · **Next-Token Top-1**: `{ppl.get('top1_accuracy', 0.0) * 100:.2f}%` · 吞吐：`{ppl.get('scored_tok_per_sec', 0.0):.1f} tok/s`",
+        ]
+        if ppl.get("has_kld"):
+            lines.append(
+                f"- **KLD (vs `{cfg.get('ref_model')}`)**: Mean `{ppl.get('mean_kld_nats', 0.0):.5f}` nats (P50 `{ppl.get('kld_p50_nats', 0.0):.5f}`, P95 `{ppl.get('kld_p95_nats', 0.0):.5f}`) · Delta PPL `{ppl.get('delta_ppl_pct', 0.0):+.2f}%` · Top-1 Agree `{ppl.get('top1_agreement', 0.0) * 100:.2f}%` · Top-5 Agree `{ppl.get('top5_agreement', 0.0) * 100:.2f}%`"
+            )
+        lines.append("")
+
+    long_ppl = res.get("long_context_ppl")
+    if long_ppl and long_ppl.get("position_buckets"):
+        lines += [
+            "## 长上下文位置分桶 PPL",
+            "",
+            "| 位置区间 (tokens) | 评分 Token 数 | Perplexity | Next-Token Top-1 |",
+            "| --- | ---: | ---: | ---: |",
+        ]
+        for b in long_ppl["position_buckets"]:
+            lines.append(
+                f"| {b['start']} - {b['end']} | {b['scored_tokens']} | {b['perplexity']:.4f} | {b['top1_accuracy'] * 100:.2f}% |"
+            )
+        lines.append("")
+
+    mech = res.get("mechanism_ab") or {}
+    if mech:
+        lines += ["## 引擎机制无损回归 (A/B)", ""]
+        if mech.get("speculative"):
+            sp = mech["speculative"]
+            lines.append(
+                f"- **投机解码 A/B**: 精确一致率 `{sp['exact_match_rate'] * 100:.1f}%` · 平均 WordF1 `{sp['avg_word_f1']:.4f}` · Decode 加速 `{sp['speedup']:.2f}x` ({sp['base_tps']:.1f} → {sp['spec_tps']:.1f} tok/s, τ={sp['avg_tau']:.2f})"
+            )
+        if mech.get("prefix_cache"):
+            pc = mech["prefix_cache"]
+            lines.append(
+                f"- **多轮 Prefix Cache A/B**: 精确一致率 `{pc['exact_match_rate'] * 100:.1f}%` · 平均 WordF1 `{pc['avg_word_f1']:.4f}` · 命中缓存 Token `{pc['cached_prefix_tokens']}`"
+            )
+        lines.append("")
+
+    benchmarks = res.get("benchmarks") or []
+    if benchmarks:
+        lines += [
+            "## 任务能力评测明细 (EvalScope)",
+            "",
+            "| 类别 | 数据集 | 得分 | 样本数 | 截断率 | 复读率 | 平均输出 tok | 吞吐 (tok/s) |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for b in benchmarks:
+            if b.get("status") == "failed":
+                lines.append(
+                    f"| {b.get('group', '-')} | {b.get('dataset', '-')} | 失败 | 0 | - | - | - | - |"
+                )
+                continue
+            sc = f"{b['score'] * 100:.2f}%" if isinstance(b.get("score"), (int, float)) else "N/A"
+            lines.append(
+                f"| {b.get('group', '-')} | {b.get('dataset', '-')} | {sc} | {b.get('n_samples', 0)} | "
+                f"{b.get('truncation_rate', 0.0) * 100:.1f}% | {b.get('repetition_loop_rate', 0.0) * 100:.1f}% | "
+                f"{b.get('avg_output_tokens', 0.0):.0f} | {b.get('avg_output_tps', 0.0):.1f} |"
+            )
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+class EvalManager:
+    """Coordinates single-concurrency model evaluation jobs inside omni_server.py."""
+
+    def __init__(
+        self,
+        daemon: Any,
+        server_port: int,
+        server_host: str = "127.0.0.1",
+        store_dir: Optional[Path] = None,
+    ) -> None:
+        self._daemon = daemon
+        self._server_host = "127.0.0.1" if server_host in ("0.0.0.0", "::", "") else server_host
+        self._server_port = server_port
+        self._store_dir = store_dir or DEFAULT_EVAL_STORE
+        self._store_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._runs: Dict[str, Dict[str, Any]] = {}
+        self._active_run_id: Optional[str] = None
+        self._cancel_event = threading.Event()
+        self._active_daemon_req_id: Optional[str] = None
+        self._active_subproc: Optional[subprocess.Popen[str]] = None
+        self._evalscope_ready_cache: Optional[bool] = None
+        self._load_persisted_runs()
+
+    def _load_persisted_runs(self) -> None:
+        for path in sorted(self._store_dir.glob("*.json"), reverse=True)[:50]:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("id"):
+                    if data.get("status") == "running":
+                        data["status"] = "cancelled"
+                        data["error"] = "Interrupted by server restart"
+                    self._runs[data["id"]] = data
+            except Exception:
+                continue
+
+    def _persist_run(self, run: Dict[str, Any]) -> None:
+        target = self._store_dir / f"{run['id']}.json"
+        tmp = self._store_dir / f".{run['id']}.json.tmp"
+        tmp.write_text(json.dumps(run, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(target)
+
+    def get_presets(self) -> Dict[str, Any]:
+        if self._evalscope_ready_cache is None:
+            self._evalscope_ready_cache = _has_evalscope()
+        return {
+            "models": self._daemon.available_models(),
+            "active_model": self._daemon.model_alias,
+            "presets": EVAL_PRESETS,
+            "text_benchmarks": TEXT_BENCHMARKS,
+            "vlm_benchmarks": VLM_BENCHMARKS,
+            "env": {
+                "evalscope_ready": self._evalscope_ready_cache,
+                "venv_dir": str(DEFAULT_VENV_DIR),
+                "wikitext_cached": DEFAULT_WIKITEXT_PATH.is_file(),
+            },
+            "active_run_id": self._active_run_id,
+        }
+
+    def list_runs(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            items = list(self._runs.values())
+        items.sort(key=lambda r: float(r.get("started_at", 0.0)), reverse=True)
+        compact: List[Dict[str, Any]] = []
+        for r in items[:50]:
+            compact.append(
+                {
+                    "id": r["id"],
+                    "model": r["model"],
+                    "status": r["status"],
+                    "started_at": r.get("started_at", 0.0),
+                    "started_at_str": r.get("started_at_str", ""),
+                    "duration_sec": round(
+                        (r.get("finished_at") or time.time()) - r.get("started_at", time.time()), 1
+                    )
+                    if r["status"] == "running"
+                    else r.get("duration_sec", 0.0),
+                    "config": r.get("config", {}),
+                    "progress": r.get("progress", {}),
+                    "overall": (r.get("results") or {}).get("overall", {}),
+                    "error": r.get("error", ""),
+                }
+            )
+        return compact
+
+    def get_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            run = self._runs.get(run_id)
+            if run is None:
+                return None
+            copy = json.loads(json.dumps(run))
+        if copy["status"] == "running":
+            copy["duration_sec"] = round(time.time() - copy.get("started_at", time.time()), 1)
+        copy["summary"] = build_evaluation_summary(copy)
+        return copy
+
+    def delete_run(self, run_id: str) -> bool:
+        with self._lock:
+            if self._active_run_id == run_id:
+                raise ValueError("Cannot delete a running evaluation; cancel it first.")
+            removed = self._runs.pop(run_id, None) is not None
+        path = self._store_dir / f"{run_id}.json"
+        if path.is_file():
+            path.unlink()
+            removed = True
+        return removed
+
+    def cancel_run(self, run_id: str) -> bool:
+        with self._lock:
+            if self._active_run_id != run_id:
+                return False
+            self._cancel_event.set()
+            req_id = self._active_daemon_req_id
+            proc = self._active_subproc
+        if req_id:
+            self._daemon.send_cancel(req_id)
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        return True
+
+    def start_run(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        model_key = str(payload.get("model") or self._daemon.model_alias).strip()
+        avail = self._daemon.available_models()
+        if model_key not in avail:
+            raise ValueError(f"Unsupported model: {model_key}")
+        ref_model = str(payload.get("ref_model") or "").strip()
+        if ref_model and ref_model not in avail:
+            raise ValueError(f"Unsupported ref_model: {ref_model}")
+        if ref_model == model_key:
+            ref_model = ""
+
+        preset_key = str(payload.get("preset") or "quick").strip()
+        base_cfg = dict(EVAL_PRESETS.get(preset_key, EVAL_PRESETS["quick"]))
+        config = {
+            "preset": preset_key,
+            "ref_model": ref_model,
+            "enable_ppl": bool(payload.get("enable_ppl", base_cfg["enable_ppl"])),
+            "ppl_windows": max(1, min(64, int(payload.get("ppl_windows", base_cfg["ppl_windows"])))),
+            "enable_long_ppl": bool(payload.get("enable_long_ppl", base_cfg["enable_long_ppl"])),
+            "long_context_size": max(
+                512, min(8192, int(payload.get("long_context_size", base_cfg["long_context_size"])))
+            ),
+            "long_bucket_size": max(
+                256, min(2048, int(payload.get("long_bucket_size", base_cfg["long_bucket_size"])))
+            ),
+            "enable_spec_ab": bool(payload.get("enable_spec_ab", base_cfg["enable_spec_ab"])),
+            "enable_cache_ab": bool(payload.get("enable_cache_ab", base_cfg["enable_cache_ab"])),
+            "text_datasets": list(
+                payload["text_datasets"]
+                if "text_datasets" in payload and payload["text_datasets"] is not None
+                else base_cfg["text_datasets"]
+            ),
+            "vlm_datasets": list(
+                payload["vlm_datasets"]
+                if "vlm_datasets" in payload and payload["vlm_datasets"] is not None
+                else base_cfg["vlm_datasets"]
+            ),
+            "limit": max(1, min(500, int(payload.get("limit", base_cfg["limit"])))),
+            "max_tokens": max(256, min(8192, int(payload.get("max_tokens", base_cfg["max_tokens"])))),
+        }
+
+        dep_err = _check_dataset_dependencies(config["text_datasets"] + config["vlm_datasets"])
+        if dep_err is not None:
+            raise RuntimeError(dep_err)
+
+        with self._lock:
+            if self._active_run_id is not None:
+                raise RuntimeError(f"Another evaluation is already running: {self._active_run_id}")
+            run_id = f"eval_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+            now = time.time()
+            run: Dict[str, Any] = {
+                "id": run_id,
+                "model": model_key,
+                "status": "running",
+                "started_at": now,
+                "started_at_str": datetime.datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S"),
+                "finished_at": None,
+                "duration_sec": 0.0,
+                "config": config,
+                "progress": {"stage": "初始化", "pct": 0, "message": "准备启动评估..."},
+                "logs": [],
+                "results": {
+                    "ppl": None,
+                    "long_context_ppl": None,
+                    "mechanism_ab": {},
+                    "benchmarks": [],
+                    "overall": {},
+                },
+                "error": "",
+            }
+            self._runs[run_id] = run
+            self._active_run_id = run_id
+            self._cancel_event.clear()
+            self._persist_run(run)
+
+        worker = threading.Thread(target=self._execute_run, args=(run_id,), daemon=True)
+        worker.start()
+        return self.get_run(run_id) or run
+
+    def _log(self, run_id: str, msg: str) -> None:
+        stamp = datetime.datetime.now().strftime("%H:%M:%S")
+        line = f"[{stamp}] {msg}"
+        with self._lock:
+            run = self._runs.get(run_id)
+            if run is not None:
+                logs: List[str] = run["logs"]
+                logs.append(line)
+                if len(logs) > 150:
+                    del logs[: len(logs) - 150]
+
+    def _set_progress(self, run_id: str, stage: str, pct: int, message: str) -> None:
+        with self._lock:
+            run = self._runs.get(run_id)
+            if run is not None:
+                run["progress"] = {
+                    "stage": stage,
+                    "pct": max(0, min(100, int(pct))),
+                    "message": message,
+                }
+                self._persist_run(run)
+
+    def _run_daemon_generate(
+        self,
+        messages: List[Dict[str, Any]],
+        max_new_tokens: int,
+        is_speculative: bool,
+        enable_prefix_cache: bool,
+    ) -> Tuple[str, Dict[str, Any]]:
+        req_id = f"evalgen-{uuid.uuid4().hex[:10]}"
+        cmd = {
+            "type": "generate",
+            "id": req_id,
+            "messages": messages,
+            "image_path": "",
+            "max_new_tokens": max_new_tokens,
+            "is_speculative_enabled": is_speculative,
+            "enable_prefix_cache": enable_prefix_cache,
+            "auto_clamp_max_new_tokens": True,
+            "stop_sequences": [],
+        }
+        chunks: List[str] = []
+        done_event: Dict[str, Any] = {}
+        with self._lock:
+            self._active_daemon_req_id = req_id
+        try:
+            for ev in self._daemon.generate(req_id, cmd):
+                etype = ev.get("type")
+                if etype == "token":
+                    chunks.append(ev.get("text", ""))
+                elif etype == "done":
+                    done_event = ev
+                elif etype == "error":
+                    raise RuntimeError(ev.get("message", "daemon generation failed"))
+        finally:
+            with self._lock:
+                self._active_daemon_req_id = None
+        return "".join(chunks), done_event
+
+    def _run_daemon_eval_logits(
+        self,
+        run_id: str,
+        stage_label: str,
+        command: Dict[str, Any],
+        on_window: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        req_id = f"evallgt-{uuid.uuid4().hex[:10]}"
+        payload = dict(command)
+        payload["type"] = "eval_logits"
+        payload["id"] = req_id
+        done_event: Dict[str, Any] = {}
+        with self._lock:
+            self._active_daemon_req_id = req_id
+        try:
+            for ev in self._daemon.generate(req_id, payload):
+                etype = ev.get("type")
+                if etype == "eval_progress":
+                    self._log(
+                        run_id,
+                        f"{stage_label} 窗口 {ev['window_index']}/{ev['total_windows']}: "
+                        f"PPL={ev['running_ppl']:.4f}, Top1={ev['window_top1'] * 100:.2f}%"
+                        + (
+                            f", KLD={ev['running_kld_nats']:.5f}"
+                            if ev.get("has_kld")
+                            else ""
+                        ),
+                    )
+                    if on_window is not None:
+                        on_window(ev)
+                elif etype == "eval_done":
+                    done_event = ev
+                elif etype == "error":
+                    raise RuntimeError(ev.get("message", "daemon eval_logits failed"))
+        finally:
+            with self._lock:
+                self._active_daemon_req_id = None
+        return done_event
+
+    def _execute_run(self, run_id: str) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix=f"omni_{run_id}_"))
+        try:
+            run = self._runs[run_id]
+            model_key: str = run["model"]
+            cfg: Dict[str, Any] = run["config"]
+            ref_model: str = cfg.get("ref_model", "")
+
+            # Compute total step budget for smooth progress bar.
+            all_eval_datasets: List[Tuple[str, str]] = (
+                [("纯文本", d) for d in cfg["text_datasets"]]
+                + [("多模态", d) for d in cfg["vlm_datasets"]]
+            )
+            total_steps = (
+                1  # model switch/check
+                + (2 if (cfg["enable_ppl"] and ref_model) else (1 if cfg["enable_ppl"] else 0))
+                + (1 if cfg["enable_long_ppl"] else 0)
+                + (1 if cfg["enable_spec_ab"] else 0)
+                + (1 if cfg["enable_cache_ab"] else 0)
+                + len(all_eval_datasets)
+            )
+            done_steps = 0
+
+            def _pct(extra: float = 0.0) -> int:
+                return int(round(100.0 * (done_steps + extra) / max(1, total_steps)))
+
+            def _check_cancel() -> None:
+                if self._cancel_event.is_set():
+                    raise InterruptedError("Evaluation cancelled by user")
+
+            corpus_path: Optional[Path] = None
+            corpus_label = ""
+            if cfg["enable_ppl"] or cfg["enable_long_ppl"]:
+                corpus_path, corpus_label = _resolve_corpus_path(
+                    self._daemon.project_root, lambda m: self._log(run_id, m)
+                )
+
+            # 1. Optional reference logits dump for KLD before switching to target model.
+            ref_logits_path = ""
+            if cfg["enable_ppl"] and ref_model and corpus_path is not None:
+                _check_cancel()
+                self._set_progress(run_id, "参考模型导出 Logits", _pct(), f"切换至参考模型 {ref_model}...")
+                self._log(run_id, f"切换至参考模型 {ref_model} 导出 KLD 基准 logits...")
+                self._daemon.switch_model(ref_model)
+                ref_logits_path = str(tmp_dir / f"{ref_model}_ref.bin")
+                self._run_daemon_eval_logits(
+                    run_id,
+                    f"参考({ref_model})",
+                    {
+                        "text_file": str(corpus_path),
+                        "dump_logits_path": ref_logits_path,
+                        "context_size_tokens": 512,
+                        "stride_tokens": 256,
+                        "max_windows": cfg["ppl_windows"],
+                        "bucket_size_tokens": 0,
+                        "is_full_first_window": False,
+                    },
+                )
+                done_steps += 1
+
+            # 2. Switch to target model.
+            _check_cancel()
+            self._set_progress(run_id, "加载目标模型", _pct(), f"确认/切换至 {model_key}...")
+            if self._daemon.model_alias != model_key:
+                self._log(run_id, f"热切换常驻推理引擎至 {model_key}...")
+                self._daemon.switch_model(model_key)
+            else:
+                self._log(run_id, f"复用当前已加载常驻模型 {model_key}（零冷启动耗时）")
+            model_info = self._daemon.model_info
+            done_steps += 1
+
+            # 3. Short-window PPL (+ KLD if ref_logits_path).
+            if cfg["enable_ppl"] and corpus_path is not None:
+                _check_cancel()
+                self._set_progress(
+                    run_id,
+                    "短窗 PPL / KLD",
+                    _pct(),
+                    f"正在评估 {corpus_label} ({cfg['ppl_windows']} 窗口)...",
+                )
+                ppl_cmd: Dict[str, Any] = {
+                    "context_size_tokens": 512,
+                    "stride_tokens": 256,
+                    "max_windows": cfg["ppl_windows"],
+                    "bucket_size_tokens": 0,
+                    "is_full_first_window": False,
+                }
+                if ref_logits_path:
+                    ppl_cmd["kld_ref_path"] = ref_logits_path
+                else:
+                    ppl_cmd["text_file"] = str(corpus_path)
+                ppl_res = self._run_daemon_eval_logits(run_id, "短窗PPL", ppl_cmd)
+                if ppl_res.get("is_cancelled"):
+                    raise InterruptedError("Evaluation cancelled by user")
+                ppl_res["corpus_label"] = corpus_label
+                with self._lock:
+                    run["results"]["ppl"] = ppl_res
+                    self._persist_run(run)
+                done_steps += 1
+
+            # 4. Long-context position-bucketed PPL.
+            if cfg["enable_long_ppl"] and corpus_path is not None:
+                _check_cancel()
+                max_ctx = int(model_info.get("max_context_tokens", 8192))
+                long_ctx = min(cfg["long_context_size"], max_ctx)
+                bucket = min(cfg["long_bucket_size"], long_ctx)
+                self._set_progress(
+                    run_id,
+                    "长上下文分桶 PPL",
+                    _pct(),
+                    f"评估 {long_ctx}-token 长上下文位置稳定性 (桶宽 {bucket})...",
+                )
+                long_res = self._run_daemon_eval_logits(
+                    run_id,
+                    f"长上下文({long_ctx})",
+                    {
+                        "text_file": str(corpus_path),
+                        "context_size_tokens": long_ctx,
+                        "stride_tokens": long_ctx,
+                        "max_windows": 1,
+                        "bucket_size_tokens": bucket,
+                        "is_full_first_window": True,
+                    },
+                )
+                if long_res.get("is_cancelled"):
+                    raise InterruptedError("Evaluation cancelled by user")
+                long_res["corpus_label"] = corpus_label
+                with self._lock:
+                    run["results"]["long_context_ppl"] = long_res
+                    self._persist_run(run)
+                done_steps += 1
+
+            # 5. Speculative decoding lossless A/B.
+            if cfg["enable_spec_ab"]:
+                _check_cancel()
+                if model_info.get("has_draft"):
+                    self._set_progress(run_id, "投机解码无损 A/B", _pct(), "对比开启与关闭投机解码的输出一致性与加速比...")
+                    spec_ab = self._run_speculative_ab(run_id)
+                    with self._lock:
+                        run["results"]["mechanism_ab"]["speculative"] = spec_ab
+                        self._persist_run(run)
+                else:
+                    self._log(run_id, f"模型 {model_key} 未配置独立草稿模型，跳过投机解码 A/B。")
+                done_steps += 1
+
+            # 6. Multi-turn Prefix Cache lossless A/B.
+            if cfg["enable_cache_ab"]:
+                _check_cancel()
+                self._set_progress(run_id, "多轮 Prefix Cache A/B", _pct(), "对比开启与关闭多轮前缀缓存的输出一致性...")
+                cache_ab = self._run_prefix_cache_ab(run_id)
+                with self._lock:
+                    run["results"]["mechanism_ab"]["prefix_cache"] = cache_ab
+                    self._persist_run(run)
+                done_steps += 1
+
+            # 7. EvalScope Text & Single-Image VLM benchmarks (fault-isolated per dataset).
+            for group_label, ds_name in all_eval_datasets:
+                _check_cancel()
+                per_subset_limit = compute_per_subset_limit(ds_name, cfg["limit"])
+                subset_cnt = DATASET_SUBSET_COUNTS.get(ds_name, 1)
+                self._set_progress(
+                    run_id,
+                    f"{group_label}基准: {ds_name}",
+                    _pct(),
+                    f"运行 EvalScope 数据集 {ds_name} (目标≤{cfg['limit']}题，{subset_cnt}子集×{per_subset_limit})...",
+                )
+                self._log(
+                    run_id,
+                    f"开始运行 EvalScope [{group_label}] {ds_name} "
+                    f"(target_limit={cfg['limit']}, per_subset_limit={per_subset_limit}, subsets={subset_cnt})...",
+                )
+                try:
+                    ds_result = self._run_evalscope_dataset(
+                        run_id=run_id,
+                        model_key=model_key,
+                        dataset=ds_name,
+                        group_label=group_label,
+                        limit=per_subset_limit,
+                        max_tokens=cfg["max_tokens"],
+                        work_dir=tmp_dir / f"es_{ds_name}",
+                    )
+                    ds_result["status"] = "ok"
+                    with self._lock:
+                        run["results"]["benchmarks"].append(ds_result)
+                        self._persist_run(run)
+                    self._log(
+                        run_id,
+                        f"完成 {ds_name}: score={ds_result['score'] * 100:.2f}% "
+                        f"(n={ds_result['n_samples']}, trunc={ds_result['truncation_rate'] * 100:.1f}%, "
+                        f"loop={ds_result['repetition_loop_rate'] * 100:.1f}%, tps={ds_result['avg_output_tps']:.1f})",
+                    )
+                except InterruptedError:
+                    raise
+                except Exception as ds_exc:
+                    failed_entry = {
+                        "dataset": ds_name,
+                        "group": group_label,
+                        "status": "failed",
+                        "error": str(ds_exc),
+                        "score": None,
+                        "n_samples": 0,
+                        "truncated_count": 0,
+                        "loop_count": 0,
+                        "empty_count": 0,
+                        "truncation_rate": 0.0,
+                        "repetition_loop_rate": 0.0,
+                        "empty_answer_rate": 0.0,
+                        "avg_output_tokens": 0.0,
+                        "avg_output_tps": 0.0,
+                        "avg_latency_sec": 0.0,
+                        "bad_cases": [],
+                    }
+                    with self._lock:
+                        run["results"]["benchmarks"].append(failed_entry)
+                        self._persist_run(run)
+                    self._log(run_id, f"数据集 {ds_name} 执行失败，已隔离并继续后续评测: {ds_exc}")
+                done_steps += 1
+
+            # 8. Aggregate overall summary metrics.
+            with self._lock:
+                run["results"]["overall"] = self._compute_overall(run["results"])
+                run["status"] = "completed"
+                run["finished_at"] = time.time()
+                run["duration_sec"] = round(run["finished_at"] - run["started_at"], 1)
+                run["progress"] = {"stage": "已完成", "pct": 100, "message": "全部评估指标已完成汇总"}
+                self._persist_run(run)
+            self._log(run_id, f"模型 {model_key} 评估全部完成！总耗时 {run['duration_sec']:.1f}s")
+        except InterruptedError as exc:
+            self._log(run_id, f"评估已取消: {exc}")
+            with self._lock:
+                run = self._runs[run_id]
+                run["results"]["overall"] = self._compute_overall(run["results"])
+                run["status"] = "cancelled"
+                run["finished_at"] = time.time()
+                run["duration_sec"] = round(run["finished_at"] - run["started_at"], 1)
+                run["progress"] = {"stage": "已取消", "pct": run["progress"].get("pct", 0), "message": str(exc)}
+                self._persist_run(run)
+        except Exception as exc:
+            self._log(run_id, f"评估失败: {exc}")
+            with self._lock:
+                run = self._runs[run_id]
+                run["results"]["overall"] = self._compute_overall(run["results"])
+                run["status"] = "failed"
+                run["error"] = str(exc)
+                run["finished_at"] = time.time()
+                run["duration_sec"] = round(run["finished_at"] - run["started_at"], 1)
+                run["progress"] = {"stage": "失败", "pct": run["progress"].get("pct", 0), "message": str(exc)}
+                self._persist_run(run)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            with self._lock:
+                self._active_run_id = None
+                self._active_subproc = None
+                self._active_daemon_req_id = None
+
+    def _run_speculative_ab(self, run_id: str) -> Dict[str, Any]:
+        cases: List[Dict[str, Any]] = []
+        exact_hits = 0
+        f1_sum = 0.0
+        base_tps_list: List[float] = []
+        spec_tps_list: List[float] = []
+        tau_list: List[float] = []
+        accept_list: List[float] = []
+        for label, prompt in SPEC_AB_PROMPTS:
+            if self._cancel_event.is_set():
+                raise InterruptedError("Evaluation cancelled by user")
+            msgs = [{"role": "user", "content": prompt, "has_image": False}]
+            spec_text, spec_stats = self._run_daemon_generate(msgs, 512, True, False)
+            base_text, base_stats = self._run_daemon_generate(msgs, 512, False, False)
+            a = _strip_think_for_compare(spec_text)
+            b = _strip_think_for_compare(base_text)
+            is_exact = (spec_text.strip() == base_text.strip()) or (a == b)
+            f1 = _word_f1(a, b)
+            if is_exact:
+                exact_hits += 1
+            f1_sum += f1
+            s_tps = float(spec_stats.get("decode_tps", 0.0))
+            b_tps = float(base_stats.get("decode_tps", 0.0))
+            if s_tps > 0:
+                spec_tps_list.append(s_tps)
+            if b_tps > 0:
+                base_tps_list.append(b_tps)
+            tau_list.append(float(spec_stats.get("avg_tok_per_step", 1.0)))
+            accept_list.append(float(spec_stats.get("spec_accept_rate", 0.0)))
+            cases.append(
+                {
+                    "label": label,
+                    "is_exact": is_exact,
+                    "word_f1": round(f1, 4),
+                    "base_tps": round(b_tps, 2),
+                    "spec_tps": round(s_tps, 2),
+                    "tau": round(float(spec_stats.get("avg_tok_per_step", 1.0)), 2),
+                }
+            )
+            self._log(
+                run_id,
+                f"投机 A/B [{label}]: exact={is_exact}, F1={f1:.4f}, {b_tps:.1f} -> {s_tps:.1f} tok/s",
+            )
+        avg_base = sum(base_tps_list) / max(1, len(base_tps_list))
+        avg_spec = sum(spec_tps_list) / max(1, len(spec_tps_list))
+        return {
+            "total_cases": len(cases),
+            "exact_match_rate": exact_hits / max(1, len(cases)),
+            "avg_word_f1": f1_sum / max(1, len(cases)),
+            "base_tps": round(avg_base, 2),
+            "spec_tps": round(avg_spec, 2),
+            "speedup": round(avg_spec / avg_base, 2) if avg_base > 0 else 1.0,
+            "avg_tau": round(sum(tau_list) / max(1, len(tau_list)), 2),
+            "avg_accept_rate": sum(accept_list) / max(1, len(accept_list)),
+            "cases": cases,
+        }
+
+    def _run_prefix_cache_ab(self, run_id: str) -> Dict[str, Any]:
+        def _run_conversation(enable_cache: bool) -> Tuple[List[str], int, float]:
+            history: List[Dict[str, Any]] = []
+            answers: List[str] = []
+            cached_toks = 0
+            prefill_ms = 0.0
+            for turn_text in CACHE_AB_TURNS:
+                if self._cancel_event.is_set():
+                    raise InterruptedError("Evaluation cancelled by user")
+                history.append({"role": "user", "content": turn_text, "has_image": False})
+                reply, stats = self._run_daemon_generate(history, 256, True, enable_cache)
+                clean = _strip_think_for_compare(reply)
+                answers.append(clean)
+                history.append({"role": "assistant", "content": clean, "has_image": False})
+                cached_toks += int(stats.get("cached_prefix_tokens", 0))
+                prefill_ms += float(stats.get("prefill_time_ms", 0.0))
+            return answers, cached_toks, prefill_ms
+
+        cached_ans, cached_toks, cached_prefill_ms = _run_conversation(True)
+        fresh_ans, _, fresh_prefill_ms = _run_conversation(False)
+        exact_hits = 0
+        f1_sum = 0.0
+        turns: List[Dict[str, Any]] = []
+        for idx, (ca, fa) in enumerate(zip(cached_ans, fresh_ans), start=1):
+            is_exact = ca == fa
+            f1 = _word_f1(ca, fa)
+            if is_exact:
+                exact_hits += 1
+            f1_sum += f1
+            turns.append({"turn": idx, "is_exact": is_exact, "word_f1": round(f1, 4)})
+        self._log(
+            run_id,
+            f"多轮 Prefix Cache A/B: exact={exact_hits}/{len(turns)}, "
+            f"F1={f1_sum / max(1, len(turns)):.4f}, cached_tok={cached_toks}",
+        )
+        return {
+            "total_turns": len(turns),
+            "exact_match_rate": exact_hits / max(1, len(turns)),
+            "avg_word_f1": f1_sum / max(1, len(turns)),
+            "cached_prefix_tokens": cached_toks,
+            "cached_prefill_ms": round(cached_prefill_ms, 1),
+            "fresh_prefill_ms": round(fresh_prefill_ms, 1),
+            "turns": turns,
+        }
+
+    def _run_evalscope_dataset(
+        self,
+        run_id: str,
+        model_key: str,
+        dataset: str,
+        group_label: str,
+        limit: int,
+        max_tokens: int,
+        work_dir: Path,
+    ) -> Dict[str, Any]:
+        py = _venv_python()
+        if py is None:
+            raise RuntimeError(f"EvalScope virtualenv not found at {DEFAULT_VENV_DIR}")
+        out_json = work_dir / "result.json"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            str(py),
+            str(Path(__file__).resolve()),
+            "--worker",
+            "--model",
+            model_key,
+            "--dataset",
+            dataset,
+            "--group",
+            group_label,
+            "--api-url",
+            f"http://{self._server_host}:{self._server_port}/v1",
+            "--limit",
+            str(limit),
+            "--max-tokens",
+            str(max_tokens),
+            "--work-dir",
+            str(work_dir),
+            "--out-json",
+            str(out_json),
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        with self._lock:
+            self._active_subproc = proc
+        tail_lines: Deque[str] = deque(maxlen=20)
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw).strip()
+            if not line:
+                continue
+            tail_lines.append(line)
+            if any(k in line for k in ("INFO:", "ERROR", "Predicting", "Reviewing", "Report")):
+                self._log(run_id, f"[EvalScope/{dataset}] {line[-140:]}")
+        rc = proc.wait()
+        with self._lock:
+            self._active_subproc = None
+        if self._cancel_event.is_set():
+            raise InterruptedError("Evaluation cancelled by user")
+        if rc != 0 or not out_json.is_file():
+            err_tail = " | ".join(list(tail_lines)[-4:])
+            raise RuntimeError(f"EvalScope dataset '{dataset}' failed (exit={rc}): {err_tail}")
+        return json.loads(out_json.read_text(encoding="utf-8"))
+
+    @staticmethod
+    def _compute_overall(results: Dict[str, Any]) -> Dict[str, Any]:
+        overall: Dict[str, Any] = {}
+        ppl = results.get("ppl")
+        if ppl:
+            overall["ppl"] = ppl.get("perplexity")
+            overall["next_token_top1"] = ppl.get("top1_accuracy")
+            if ppl.get("has_kld"):
+                overall["mean_kld_nats"] = ppl.get("mean_kld_nats")
+                overall["delta_ppl_pct"] = ppl.get("delta_ppl_pct")
+                overall["kld_top1_agreement"] = ppl.get("top1_agreement")
+        benches: List[Dict[str, Any]] = results.get("benchmarks") or []
+        ok_benches = [b for b in benches if b.get("status", "ok") != "failed"]
+        failed_names = [b.get("dataset", "?") for b in benches if b.get("status") == "failed"]
+        if failed_names:
+            overall["failed_datasets"] = failed_names
+        text_scores = [b["score"] for b in ok_benches if b.get("group") == "纯文本" and isinstance(b.get("score"), (int, float))]
+        vlm_scores = [b["score"] for b in ok_benches if b.get("group") == "多模态" and isinstance(b.get("score"), (int, float))]
+        if text_scores:
+            overall["text_avg_score"] = sum(text_scores) / len(text_scores)
+        if vlm_scores:
+            overall["vlm_avg_score"] = sum(vlm_scores) / len(vlm_scores)
+        all_scores = text_scores + vlm_scores
+        if all_scores:
+            overall["overall_score"] = sum(all_scores) / len(all_scores)
+        total_n = sum(int(b.get("n_samples", 0)) for b in ok_benches)
+        if total_n > 0:
+            overall["truncation_rate"] = sum(int(b.get("truncated_count", 0)) for b in ok_benches) / total_n
+            overall["repetition_loop_rate"] = sum(int(b.get("loop_count", 0)) for b in ok_benches) / total_n
+            overall["empty_answer_rate"] = sum(int(b.get("empty_count", 0)) for b in ok_benches) / total_n
+            tps_vals = [float(b.get("avg_output_tps", 0.0)) for b in ok_benches if b.get("avg_output_tps")]
+            if tps_vals:
+                overall["avg_output_tps"] = sum(tps_vals) / len(tps_vals)
+        mech = results.get("mechanism_ab") or {}
+        if mech.get("speculative"):
+            overall["spec_exact_rate"] = mech["speculative"]["exact_match_rate"]
+            overall["spec_speedup"] = mech["speculative"]["speedup"]
+        if mech.get("prefix_cache"):
+            overall["cache_exact_rate"] = mech["prefix_cache"]["exact_match_rate"]
+        return overall
+
+
+def _inspect_evalscope_artifacts(
+    work_dir: Path, max_tokens: int
+) -> Tuple[int, int, int, int, List[Dict[str, Any]]]:
+    """Scans EvalScope review/prediction JSONLs for health metrics and Bad Cases."""
+    total_samples = 0
+    truncated_count = 0
+    loop_count = 0
+    empty_count = 0
+    bad_cases: List[Dict[str, Any]] = []
+
+    pred_finish_map: Dict[Tuple[str, str], Tuple[str, int]] = {}
+    for pf in work_dir.glob("predictions/**/*.jsonl"):
+        subset_stem = pf.stem
+        for line in pf.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            sid = str(rec.get("index", rec.get("id", "")))
+            model_out = rec.get("model_output") if isinstance(rec.get("model_output"), dict) else {}
+            choices = rec.get("choices") or model_out.get("choices") or []
+            finish = str(
+                rec.get("stop_reason")
+                or model_out.get("stop_reason")
+                or (choices[0].get("finish_reason", "") if choices and isinstance(choices[0], dict) else "")
+            )
+            usage = rec.get("usage") or model_out.get("usage") or {}
+            comp_toks = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+            pred_finish_map[(subset_stem, sid)] = (finish, comp_toks)
+            pred_finish_map[("", sid)] = (finish, comp_toks)
+
+    for rf in sorted(work_dir.glob("reviews/**/*.jsonl")):
+        subset = rf.stem
+        for line in rf.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            total_samples += 1
+            ss = rec.get("sample_score") or {}
+            score_obj = ss.get("score") or {}
+            val_obj = score_obj.get("value")
+            if isinstance(val_obj, dict) and val_obj:
+                numeric = next(iter(val_obj.values()))
+            else:
+                numeric = val_obj
+            is_correct = bool(isinstance(numeric, (int, float)) and numeric >= 0.999)
+            pred_text = str(score_obj.get("prediction") or "")
+            extracted = str(score_obj.get("extracted_prediction") or "")
+            target = str(rec.get("target") or "")
+            sid = str(rec.get("index", rec.get("id", "")))
+            finish_reason, comp_toks = pred_finish_map.get(
+                (subset, sid), pred_finish_map.get(("", sid), ("", 0))
+            )
+            is_trunc = (
+                finish_reason in ("length", "max_tokens")
+                or (comp_toks >= max_tokens - 2 and max_tokens > 0)
+                or ("<think>" in pred_text and "</think>" not in pred_text)
+            )
+            is_loop = has_repetition_loop(pred_text)
+            is_empty = not extracted.strip() and not pred_text.strip()
+            if is_trunc:
+                truncated_count += 1
+            if is_loop:
+                loop_count += 1
+            if is_empty:
+                empty_count += 1
+            if (not is_correct or is_trunc or is_loop) and len(bad_cases) < 12:
+                bad_cases.append(
+                    {
+                        "subset": subset,
+                        "index": sid,
+                        "target": target[:120],
+                        "extracted": extracted[:120],
+                        "is_truncated": is_trunc,
+                        "is_loop": is_loop,
+                        "prediction_tail": pred_text[-280:] if pred_text else "",
+                    }
+                )
+    return total_samples, truncated_count, loop_count, empty_count, bad_cases
+
+
+def _run_worker_cli(argv: List[str]) -> int:
+    parser = argparse.ArgumentParser(description="Internal EvalScope single-dataset worker")
+    parser.add_argument("--worker", action="store_true")
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--dataset", required=True)
+    parser.add_argument("--group", required=True)
+    parser.add_argument("--api-url", required=True)
+    parser.add_argument("--limit", type=int, required=True)
+    parser.add_argument("--max-tokens", type=int, required=True)
+    parser.add_argument("--work-dir", required=True)
+    parser.add_argument("--out-json", required=True)
+    args = parser.parse_args(argv)
+
+    os.environ.setdefault("MODELSCOPE_REPO_TREE_PAGE_TIMEOUT_SECONDS", "120")
+    os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+
+    from evalscope.config import TaskConfig
+    from evalscope.run import run_task
+
+    work_dir = Path(args.work_dir)
+    task_cfg = TaskConfig(
+        model=args.model,
+        model_id=args.model,
+        api_url=args.api_url,
+        api_key="EMPTY",
+        eval_type="openai_api",
+        datasets=[args.dataset],
+        dataset_hub="modelscope",
+        eval_batch_size=1,
+        limit=args.limit,
+        generation_config={
+            "max_tokens": args.max_tokens,
+            "temperature": 0.0,
+            "timeout": 600.0,
+            "retries": 2,
+            "extra_body": {
+                "enable_speculative": True,
+                "enable_prefix_cache": False,
+                "split_thinking": True,
+                "thinking_budget": int(args.max_tokens * 0.72),
+            },
+        },
+        work_dir=str(work_dir),
+        no_timestamp=True,
+        collect_perf=True,
+        ignore_errors=True,
+        seed=42,
+    )
+    res_map = run_task(task_cfg)
+    rep = res_map.get(args.dataset) if isinstance(res_map, dict) else None
+    rep_dict = rep.model_dump() if hasattr(rep, "model_dump") else (rep if isinstance(rep, dict) else {})
+    metrics = rep_dict.get("metrics") or []
+    score = metrics[0].get("score") if metrics else None
+    perf_summary = (rep_dict.get("perf_metrics") or {}).get("summary") or {}
+    n_samples = int(perf_summary.get("n_samples", 0))
+    avg_tps = float((perf_summary.get("throughput") or {}).get("avg_output_tps", 0.0))
+    avg_lat = float((perf_summary.get("latency") or {}).get("mean", 0.0))
+    avg_out_toks = float(((perf_summary.get("usage") or {}).get("output_tokens") or {}).get("mean", 0.0))
+
+    rev_n, trunc_n, loop_n, empty_n, bad_cases = _inspect_evalscope_artifacts(work_dir, args.max_tokens)
+    effective_n = rev_n or n_samples
+    if effective_n == 0:
+        raise RuntimeError(f"Dataset '{args.dataset}' produced 0 valid scored samples")
+    denom = max(1, effective_n)
+    output = {
+        "dataset": args.dataset,
+        "group": args.group,
+        "score": float(score) if isinstance(score, (int, float)) else 0.0,
+        "n_samples": effective_n,
+        "truncated_count": trunc_n,
+        "loop_count": loop_n,
+        "empty_count": empty_n,
+        "truncation_rate": trunc_n / denom,
+        "repetition_loop_rate": loop_n / denom,
+        "empty_answer_rate": empty_n / denom,
+        "avg_output_tokens": avg_out_toks,
+        "avg_output_tps": avg_tps,
+        "avg_latency_sec": avg_lat,
+        "bad_cases": bad_cases,
+    }
+    Path(args.out_json).write_text(json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_run_worker_cli(sys.argv[1:]))

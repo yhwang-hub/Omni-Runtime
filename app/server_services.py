@@ -10,6 +10,7 @@ from collections import deque
 import base64
 import datetime
 import hashlib
+import io
 import json
 import math
 import os
@@ -36,6 +37,34 @@ def parse_conf_file(conf_path: Path) -> Dict[str, str]:
     return values
 
 
+def normalize_image_bytes(raw: bytes, header: str = "") -> Tuple[bytes, str]:
+    """Transcodes WebP/GIF/BMP or non-RGB images to standard RGB JPEG/PNG for C++ stb_image."""
+    low = header.lower()
+    is_native = (
+        (raw[:2] == b"\xff\xd8" and "webp" not in low)
+        or (raw[:8] == b"\x89PNG\r\n\x1a\n" and "webp" not in low)
+    )
+    if is_native:
+        return raw, ".png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else ".jpg"
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as img:
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                bg = Image.new("RGB", img.size, (255, 255, 255))
+                rgba = img.convert("RGBA")
+                bg.paste(rgba, mask=rgba.split()[3])
+                rgb = bg
+            else:
+                rgb = img.convert("RGB")
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=95)
+            return buf.getvalue(), ".jpg"
+    except Exception:
+        ext = ".png" if "png" in low else ".jpg"
+        return raw, ext
+
+
 class SessionStore:
     """Persists chat sessions and uploaded images under ~/.cache/omni-runtime/app_data."""
 
@@ -54,14 +83,7 @@ class SessionStore:
     def save_data_url(self, data_url: str) -> Tuple[str, Path]:
         """Stores a data:image/...;base64,... URL on disk and returns (/v1/uploads/<name>, path)."""
         header, _, b64_data = data_url.partition(",")
-        raw = base64.b64decode(b64_data)
-        ext = ".jpg"
-        if "png" in header:
-            ext = ".png"
-        elif "webp" in header:
-            ext = ".webp"
-        elif "gif" in header:
-            ext = ".gif"
+        raw, ext = normalize_image_bytes(base64.b64decode(b64_data), header)
         digest = hashlib.sha256(raw).hexdigest()[:24]
         filename = f"{digest}{ext}"
         path = self._uploads_dir / filename

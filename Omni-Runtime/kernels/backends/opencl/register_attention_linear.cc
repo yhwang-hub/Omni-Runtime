@@ -4,6 +4,7 @@
 #include "Omni-Runtime/kernels/ops/attention/gqa_attention_kernel/gqa_attention_opencl_runtime.h"
 #include "Omni-Runtime/kernels/ops/attention/mha_kernel/mha_opencl_runtime.h"
 #include "Omni-Runtime/kernels/ops/attention/qsa_kernel/qsa_opencl_runtime.h"
+#include "Omni-Runtime/kernels/ops/linear/fp8_channel_kernel/fp8_channel_opencl_runtime.h"
 #include "Omni-Runtime/kernels/ops/linear/fp8_gemm_kernel/fp8_gemm_opencl_runtime.h"
 #include "Omni-Runtime/kernels/ops/linear/fp8_kernel/fp8_opencl_runtime.h"
 #include "Omni-Runtime/kernels/ops/linear/fused_ffn_kernel/fused_ffn_opencl_runtime.h"
@@ -34,6 +35,7 @@ bool RegisterOpenCLAttentionLinearOps() {
                                                             OpFamily::kMemory) &&
          RegisterTypedOpenCLOp<backend::Fp8Linear>("Fp8Linear", OpFamily::kLinear) &&
          RegisterTypedOpenCLOp<backend::Fp8GemmLinear>("Fp8GemmLinear", OpFamily::kLinear) &&
+         RegisterTypedOpenCLOp<backend::Fp8ChannelLinear>("Fp8ChannelLinear", OpFamily::kLinear) &&
          RegisterTypedOpenCLOp<backend::FusedFfn>("FusedFfn", OpFamily::kLinear);
 }
 

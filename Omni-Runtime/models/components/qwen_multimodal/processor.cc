@@ -44,6 +44,9 @@ bool QwenProcessor::Prepare(const GenerationRequest &request, const int32_t imag
       request.messages.empty()
           ? chat.BuildUserPrompt(request.prompt, !request.image_path.empty(), &text)
           : chat.BuildConversationPrompt(request.messages, !request.image_path.empty(), &text);
+  if (is_formatted && !request.assistant_prefill.empty()) {
+    text += request.assistant_prefill;
+  }
   OMNI_RETURN_VAL_IF(
       !is_formatted || !tokenizer_->Encode(text, &prompt->tokens),
       (*error_message = "prompt tokenization failed: " + tokenizer_->error_message(), false));
