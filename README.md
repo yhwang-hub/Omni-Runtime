@@ -199,3 +199,4 @@ Omni-Runtime/
 | [docs/multi_turn_and_chat_app.md](docs/multi_turn_and_chat_app.md) | 多轮对话状态复用（KV/GDN/DSpine/ViT Prefix Cache）与聊天应用架构 |
 | [docs/qwen3_8_fp8.md](docs/qwen3_8_fp8.md) | Qwen3.8-27B-FP8 模型适配与实测数据 |
 | [docs/build_and_test_guide.md](docs/build_and_test_guide.md) | Bazel 构建、测试目标与回归验证指南 |
+| [docs/model_evaluation_guide.md](docs/model_evaluation_guide.md) | 模型效果评估体系、指标详解、Web/CLI 使用指南与 Qwen4-35B-A3B-FP8 优化实战案例 |

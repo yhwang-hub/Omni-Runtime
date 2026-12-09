@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -7,6 +8,7 @@
 #include "Omni-Runtime/backend/backend_compute_define.h"
 #include "Omni-Runtime/backend/backend_cuda_utils.h"
 #include "Omni-Runtime/backend/backend_define.h"
+#include "Omni-Runtime/kernels/api/kernel_workspace.h"
 #include "Omni-Runtime/kernels/backends/cuda/cuda_kernel_runtime.h"
 
 namespace omni_runtime {
@@ -92,11 +94,74 @@ template <typename T> struct CudaOperator<T, backend::QsaSparseAttention> final 
         args.compressed_k_cache.IsValid()
             ? backend::cuda_internal::CudaAddress<float>(args.compressed_k_cache)
             : nullptr;
+
+    const int32_t max_selected_blocks =
+        args.compress_ratio >= 2
+            ? std::min(1024, std::max(1, args.indexer_budget / args.compress_ratio))
+            : 1;
+    const int32_t max_comp_blocks =
+        args.compress_ratio >= 2 ? (args.cached_token_count / args.compress_ratio) : 0;
+    const int32_t *selected_blocks_ptr = nullptr;
+    const int32_t *selected_counts_ptr = nullptr;
+
+    if (index_q_ptr != nullptr && comp_k_ptr != nullptr && args.compress_ratio >= 2 &&
+        args.index_n_heads > 0 && args.index_head_dim > 0 &&
+        args.cached_token_count > args.indexer_budget && max_comp_blocks > max_selected_blocks) {
+      constexpr uint64_t kMaxScoreWorkspaceBytes = 32ULL * 1024ULL * 1024ULL;
+      const uint64_t row_score_bytes =
+          static_cast<uint64_t>(max_comp_blocks) * static_cast<uint64_t>(sizeof(float));
+      const int32_t q_batch_cap = std::max(
+          1, std::min(args.query_token_count,
+                      static_cast<int32_t>(kMaxScoreWorkspaceBytes / std::max<uint64_t>(1ULL, row_score_bytes))));
+      const uint64_t score_bytes = static_cast<uint64_t>(q_batch_cap) * row_score_bytes;
+      const uint64_t sel_blocks_bytes = static_cast<uint64_t>(args.query_token_count) *
+                                        static_cast<uint64_t>(max_selected_blocks) *
+                                        static_cast<uint64_t>(sizeof(int32_t));
+      const uint64_t sel_counts_bytes =
+          static_cast<uint64_t>(args.query_token_count) * static_cast<uint64_t>(sizeof(int32_t));
+      api::KernelWorkspaceArena &arena = api::KernelWorkspaceArena::DefaultCudaArena();
+      backend::DeviceView scores_view{};
+      backend::DeviceView blocks_view{};
+      backend::DeviceView counts_view{};
+      OMNI_RETURN_VAL_IF(!arena.AcquireWorkspace("qsa_block_scores", score_bytes, &scores_view),
+                         false);
+      OMNI_RETURN_VAL_IF(
+          !arena.AcquireWorkspace("qsa_selected_blocks", sel_blocks_bytes, &blocks_view), false);
+      OMNI_RETURN_VAL_IF(
+          !arena.AcquireWorkspace("qsa_selected_counts", sel_counts_bytes, &counts_view), false);
+      float *const scores_ptr = backend::cuda_internal::CudaAddress<float>(scores_view);
+      int32_t *const blocks_mut_ptr = backend::cuda_internal::CudaAddress<int32_t>(blocks_view);
+      int32_t *const counts_mut_ptr = backend::cuda_internal::CudaAddress<int32_t>(counts_view);
+      for (int32_t q_offset = 0; q_offset < args.query_token_count; q_offset += q_batch_cap) {
+        const int32_t q_batch_count = std::min(q_batch_cap, args.query_token_count - q_offset);
+        OMNI_RETURN_VAL_IF(
+            !CudaKernelRuntime::CompileAndLaunch(
+                "backend_QsaSelectBlocks",
+                CudaKernelRuntime::MakeKernelSource<T>(
+                    "kernels/ops/attention/qsa_kernel/qsa_kernel.cuh",
+                    "omni_runtime::kernels::qsa_kernel::QsaSelectBlocksImpl"),
+                backend::KernelLaunchConfig{
+                    .grid_dim = {static_cast<uint32_t>(q_batch_count), 1U, 1U},
+                    .block_dim = {256U, 1U, 1U},
+                    .shared_memory_bytes = 0U},
+                index_q_ptr, comp_k_ptr, cache_pos_ptr, q_offset, q_batch_count,
+                args.cached_token_count, args.start_position, args.index_n_heads,
+                args.index_head_dim, args.indexer_budget, args.compress_ratio, max_comp_blocks,
+                max_selected_blocks, scores_ptr, blocks_mut_ptr, counts_mut_ptr),
+            false);
+      }
+      selected_blocks_ptr = blocks_mut_ptr;
+      selected_counts_ptr = counts_mut_ptr;
+    }
+
     const int32_t group_size = args.query_head_count / args.key_value_head_count;
     if (args.query_token_count >= 1 && args.query_token_count <= 8 && args.head_dim == 256 &&
         group_size <= 8 && args.decode_partials.IsValid()) {
       const int32_t max_partitions = std::max(1, (args.cached_token_count + 127) / 128);
-      const int32_t target_parts = args.query_token_count == 1 ? 24 : 8;
+      const int32_t target_parts =
+          args.cached_token_count <= args.indexer_budget
+              ? 8
+              : (args.query_token_count == 1 ? 24 : 8);
       const int32_t partitions = std::min(target_parts, max_partitions);
       const uint64_t needed_partials = static_cast<uint64_t>(args.query_token_count) *
                                        args.query_head_count * partitions * 258ULL;
@@ -116,9 +181,10 @@ template <typename T> struct CudaOperator<T, backend::QsaSparseAttention> final 
                 backend::cuda_internal::CudaAddress<T>(args.query),
                 backend::cuda_internal::CudaAddress<T>(args.key_cache),
                 backend::cuda_internal::CudaAddress<T>(args.value_cache), cache_pos_ptr,
-                args.query_token_count, args.query_head_count, args.key_value_head_count,
-                args.cached_token_count, args.start_position, args.indexer_budget, partitions,
-                backend::cuda_internal::CudaAddress<float>(args.decode_partials)),
+                selected_blocks_ptr, selected_counts_ptr, args.query_token_count,
+                args.query_head_count, args.key_value_head_count, args.cached_token_count,
+                args.start_position, args.indexer_budget, args.compress_ratio, max_selected_blocks,
+                partitions, backend::cuda_internal::CudaAddress<float>(args.decode_partials)),
             false);
         return CudaKernelRuntime::CompileAndLaunch(
             "backend_QsaDecodeMerge",
@@ -149,8 +215,9 @@ template <typename T> struct CudaOperator<T, backend::QsaSparseAttention> final 
           backend::cuda_internal::CudaAddress<T>(args.query),
           backend::cuda_internal::CudaAddress<T>(args.key_cache),
           backend::cuda_internal::CudaAddress<T>(args.value_cache), cache_pos_ptr,
-          args.query_token_count, args.query_head_count, args.key_value_head_count,
-          args.cached_token_count, args.start_position, args.indexer_budget,
+          selected_blocks_ptr, selected_counts_ptr, args.query_token_count, args.query_head_count,
+          args.key_value_head_count, args.cached_token_count, args.start_position,
+          args.indexer_budget, args.compress_ratio, max_selected_blocks,
           backend::cuda_internal::CudaAddress<T>(args.output));
     }
     return CudaKernelRuntime::CompileAndLaunch(
@@ -163,12 +230,12 @@ template <typename T> struct CudaOperator<T, backend::QsaSparseAttention> final 
                          static_cast<uint32_t>(args.query_head_count), 1U},
             .block_dim = {256U, 1U, 1U},
             .shared_memory_bytes = 0U},
-        backend::cuda_internal::CudaAddress<T>(args.query), index_q_ptr,
+        backend::cuda_internal::CudaAddress<T>(args.query),
         backend::cuda_internal::CudaAddress<T>(args.key_cache),
-        backend::cuda_internal::CudaAddress<T>(args.value_cache), comp_k_ptr, cache_pos_ptr,
-        args.query_token_count, args.query_head_count, args.key_value_head_count,
-        args.cached_token_count, args.start_position, args.head_dim, args.index_n_heads,
-        args.index_head_dim, args.indexer_budget, args.compress_ratio,
+        backend::cuda_internal::CudaAddress<T>(args.value_cache), cache_pos_ptr,
+        selected_blocks_ptr, selected_counts_ptr, args.query_token_count, args.query_head_count,
+        args.key_value_head_count, args.cached_token_count, args.start_position, args.head_dim,
+        args.indexer_budget, args.compress_ratio, max_selected_blocks,
         backend::cuda_internal::CudaAddress<T>(args.output));
   }
 };

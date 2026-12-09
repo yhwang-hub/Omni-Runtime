@@ -137,20 +137,211 @@ __global__ void QsaIndexCompressImpl(
   }
 }
 
-// QSA Sparse GQA Attention:
-// - When active causal length <= indexer_budget, attends densely to all [0 .. key_limit - 1].
-// - When active causal length > indexer_budget, scores compressed blocks with index_q and attends
-//   to the top-k compressed blocks plus the local tail window.
+// Stage-1 QSA Top-K Sparse Block Selection (supports up to 1M+ context via global workspace).
+// Grid: (q_batch_count, 1, 1), Block: (256, 1, 1).
+// Writes ascending compressed block indices into selected_blocks[(q_offset + local_q) * max_selected]
+// and selected block count into selected_counts[q_offset + local_q] (0 means dense fallback).
+template <typename T>
+__global__ __launch_bounds__(256) void QsaSelectBlocksImpl(
+    const float *const __restrict__ index_q, const float *const __restrict__ compressed_k_cache,
+    const int32_t *const __restrict__ cache_position, const int32_t q_offset,
+    const int32_t q_batch_count, const int32_t cached_token_count, const int32_t start_position,
+    const int32_t index_n_heads, const int32_t index_head_dim, const int32_t indexer_budget,
+    const int32_t compress_ratio, const int32_t max_comp_blocks, const int32_t max_selected_blocks,
+    float *const __restrict__ block_scores_global, int32_t *const __restrict__ selected_blocks,
+    int32_t *const __restrict__ selected_counts) {
+  const int32_t local_q = static_cast<int32_t>(blockIdx.x);
+  if (local_q >= q_batch_count) {
+    return;
+  }
+  const int32_t q_idx = q_offset + local_q;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t base_pos = cache_position != nullptr ? cache_position[0] : start_position;
+  const int32_t key_limit = min(cached_token_count, base_pos + q_idx + 1);
+  constexpr int32_t kMaxIndexElems = 512;
+
+  if (key_limit <= indexer_budget || index_q == nullptr || compressed_k_cache == nullptr ||
+      compress_ratio < 2 || index_n_heads <= 0 || index_head_dim <= 0 ||
+      index_n_heads * index_head_dim > kMaxIndexElems) {
+    if (tid == 0) {
+      selected_counts[q_idx] = 0;
+    }
+    return;
+  }
+
+  const int32_t num_comp_blocks = min(max_comp_blocks, key_limit / compress_ratio);
+  const int32_t tail_tokens = key_limit - num_comp_blocks * compress_ratio;
+  const int32_t budget_blocks = min(
+      max_selected_blocks,
+      min(num_comp_blocks, max(1, (indexer_budget - tail_tokens) / compress_ratio)));
+  if (budget_blocks >= num_comp_blocks) {
+    if (tid == 0) {
+      selected_counts[q_idx] = 0;
+    }
+    return;
+  }
+
+  const int32_t sink_blocks = min(4, budget_blocks / 16);
+  const int32_t local_blocks = min(256, max(1, budget_blocks / 2));
+  const int32_t local_begin = max(sink_blocks, num_comp_blocks - local_blocks);
+  const int32_t hist_count = local_begin - sink_blocks;
+  const int32_t topk_hist = max(0, budget_blocks - sink_blocks - (num_comp_blocks - local_begin));
+
+  __shared__ float q_idx_smem[kMaxIndexElems];
+  __shared__ float minmax_smem[16];
+  __shared__ int32_t count_smem[8];
+
+  const int32_t index_elems = index_n_heads * index_head_dim;
+  const uint64_t iq_base = static_cast<uint64_t>(q_idx) * static_cast<uint64_t>(index_elems);
+  for (int32_t idx = tid; idx < index_elems; idx += 256) {
+    q_idx_smem[idx] = index_q[iq_base + static_cast<uint64_t>(idx)];
+  }
+  __syncthreads();
+
+  float *const scores =
+      block_scores_global + static_cast<uint64_t>(local_q) * static_cast<uint64_t>(max_comp_blocks);
+  const float idx_scale = rsqrtf(static_cast<float>(index_head_dim));
+  float local_min = 1.0e30f;
+  float local_max = -1.0e30f;
+  for (int32_t b = sink_blocks + tid; b < local_begin; b += 256) {
+    const uint64_t k_base = static_cast<uint64_t>(b) * static_cast<uint64_t>(index_head_dim);
+    float total_score = 0.0f;
+    for (int32_t h = 0; h < index_n_heads; ++h) {
+      const float *const qh = q_idx_smem + h * index_head_dim;
+      float dot = 0.0f;
+      for (int32_t d = 0; d < index_head_dim; ++d) {
+        dot = fmaf(qh[d], compressed_k_cache[k_base + static_cast<uint64_t>(d)], dot);
+      }
+      total_score += fmaxf(0.0f, dot * idx_scale);
+    }
+    scores[b] = total_score;
+    local_min = fminf(local_min, total_score);
+    local_max = fmaxf(local_max, total_score);
+  }
+
+  const int32_t lane = tid & 31;
+  const int32_t warp = tid >> 5;
+  for (int32_t off = 16; off > 0; off >>= 1) {
+    local_min = fminf(local_min, __shfl_xor_sync(0xFFFFFFFFU, local_min, off));
+    local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFU, local_max, off));
+  }
+  if (lane == 0) {
+    minmax_smem[warp] = local_min;
+    minmax_smem[8 + warp] = local_max;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float gmin = 1.0e30f;
+    float gmax = -1.0e30f;
+    for (int32_t w = 0; w < 8; ++w) {
+      gmin = fminf(gmin, minmax_smem[w]);
+      gmax = fmaxf(gmax, minmax_smem[8 + w]);
+    }
+    minmax_smem[0] = gmin;
+    minmax_smem[1] = gmax;
+  }
+  __syncthreads();
+
+  float lo = minmax_smem[0];
+  float hi = minmax_smem[1];
+  if (topk_hist > 0 && hist_count > topk_hist && hi > lo) {
+    for (int32_t iter = 0; iter < 20; ++iter) {
+      const float mid = 0.5f * (lo + hi);
+      int32_t cnt = 0;
+      for (int32_t b = sink_blocks + tid; b < local_begin; b += 256) {
+        if (scores[b] >= mid) {
+          ++cnt;
+        }
+      }
+      for (int32_t off = 16; off > 0; off >>= 1) {
+        cnt += __shfl_xor_sync(0xFFFFFFFFU, cnt, off);
+      }
+      if (lane == 0) {
+        count_smem[warp] = cnt;
+      }
+      __syncthreads();
+      if (tid == 0) {
+        int32_t total = 0;
+        for (int32_t w = 0; w < 8; ++w) {
+          total += count_smem[w];
+        }
+        count_smem[0] = total;
+      }
+      __syncthreads();
+      if (count_smem[0] >= topk_hist) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+  }
+
+  if (tid == 0) {
+    const float threshold = lo;
+    int32_t *const out_blocks =
+        selected_blocks + static_cast<uint64_t>(q_idx) * static_cast<uint64_t>(max_selected_blocks);
+    int32_t out_idx = 0;
+    for (int32_t b = 0; b < sink_blocks; ++b) {
+      out_blocks[out_idx] = b;
+      ++out_idx;
+    }
+    if (topk_hist > 0) {
+      int32_t strict_count = 0;
+      for (int32_t b = sink_blocks; b < local_begin; ++b) {
+        if (scores[b] > threshold) {
+          ++strict_count;
+        }
+      }
+      int32_t tie_budget = max(0, topk_hist - strict_count);
+      int32_t picked = 0;
+      for (int32_t b = sink_blocks; b < local_begin && picked < topk_hist; ++b) {
+        if (scores[b] > threshold) {
+          out_blocks[out_idx] = b;
+          ++out_idx;
+          ++picked;
+        } else if (scores[b] == threshold && tie_budget > 0) {
+          out_blocks[out_idx] = b;
+          ++out_idx;
+          ++picked;
+          --tie_budget;
+        }
+      }
+    }
+    for (int32_t b = local_begin; b < num_comp_blocks; ++b) {
+      out_blocks[out_idx] = b;
+      ++out_idx;
+    }
+    selected_counts[q_idx] = out_idx;
+  }
+}
+
+__device__ __forceinline__ int32_t QsaMapLogicalKeyPos(
+    const int32_t logical_idx, const int32_t selected_block_count, const int32_t compress_ratio,
+    const int32_t tail_base, const int32_t dense_k_start,
+    const int32_t *const __restrict__ selected_blocks) {
+  if (selected_block_count <= 0 || selected_blocks == nullptr) {
+    return dense_k_start + logical_idx;
+  }
+  const int32_t comp_tokens = selected_block_count * compress_ratio;
+  if (logical_idx < comp_tokens) {
+    const int32_t blk = selected_blocks[logical_idx / compress_ratio];
+    return blk * compress_ratio + (logical_idx % compress_ratio);
+  }
+  return tail_base + (logical_idx - comp_tokens);
+}
+
+// QSA Sparse GQA Attention (Stage-2 generic fallback).
+// Grid: (query_token_count, query_head_count, 1), Block: (256, 1, 1).
 template <typename T>
 __global__ void QsaSparseAttentionImpl(
-    const T *const __restrict__ query, const float *const __restrict__ index_q,
-    const T *const __restrict__ key_cache, const T *const __restrict__ value_cache,
-    const float *const __restrict__ compressed_k_cache,
-    const int32_t *const __restrict__ cache_position, const int32_t query_token_count,
+    const T *const __restrict__ query, const T *const __restrict__ key_cache,
+    const T *const __restrict__ value_cache, const int32_t *const __restrict__ cache_position,
+    const int32_t *const __restrict__ selected_blocks_all,
+    const int32_t *const __restrict__ selected_counts, const int32_t query_token_count,
     const int32_t query_head_count, const int32_t key_value_head_count,
     const int32_t cached_token_count, const int32_t start_position, const int32_t head_dim,
-    const int32_t index_n_heads, const int32_t index_head_dim, const int32_t indexer_budget,
-    const int32_t compress_ratio, T *const __restrict__ output) {
+    const int32_t indexer_budget, const int32_t compress_ratio, const int32_t max_selected_blocks,
+    T *const __restrict__ output) {
   const int32_t q_idx = static_cast<int32_t>(blockIdx.x);
   const int32_t q_head = static_cast<int32_t>(blockIdx.y);
   if (q_idx >= query_token_count || q_head >= query_head_count) {
@@ -172,15 +363,26 @@ __global__ void QsaSparseAttentionImpl(
   }
   __syncthreads();
 
+  const int32_t selected_block_count = selected_counts != nullptr ? selected_counts[q_idx] : 0;
+  const int32_t *const selected_blocks =
+      selected_blocks_all != nullptr
+          ? (selected_blocks_all +
+             static_cast<uint64_t>(q_idx) * static_cast<uint64_t>(max_selected_blocks))
+          : nullptr;
+  const int32_t dense_k_start = key_limit > indexer_budget ? (key_limit - indexer_budget) : 0;
+  const int32_t tail_base =
+      compress_ratio > 0 ? (key_limit / compress_ratio) * compress_ratio : key_limit;
+  const int32_t active_len = selected_block_count > 0
+                                 ? (selected_block_count * compress_ratio + (key_limit - tail_base))
+                                 : (key_limit - dense_k_start);
+
   float out_acc = 0.0f;
   float max_score = -1.0e38f;
   float sum_exp = 0.0f;
 
-  // Determine window: if within indexer_budget, attend to every causal token directly;
-  // otherwise attend to the most recent indexer_budget tokens (exact local window fallback).
-  const int32_t k_start = key_limit > indexer_budget ? (key_limit - indexer_budget) : 0;
-
-  for (int32_t k_pos = k_start; k_pos < key_limit; ++k_pos) {
+  for (int32_t idx = 0; idx < active_len; ++idx) {
+    const int32_t k_pos = QsaMapLogicalKeyPos(idx, selected_block_count, compress_ratio, tail_base,
+                                              dense_k_start, selected_blocks);
     const uint64_t kv_base =
         static_cast<uint64_t>(k_pos) * kv_stride + static_cast<uint64_t>(kv_head) * head_dim;
     float dot = 0.0f;
@@ -203,17 +405,18 @@ __global__ void QsaSparseAttentionImpl(
   }
 }
 
-// High-throughput Prefill GQA Attention (D=256, group_size <= 8):
-// Shares 128-bit vectorized KV loads across all `group_size` query heads in one block with
-// 4-key tiling in shared memory (cuts KV traffic by 8x and __syncthreads() by 4x).
+// High-throughput Prefill GQA Attention (D=256, group_size <= 8) reading Stage-1 sparse blocks.
 // Grid: (query_token_count, key_value_head_count, 1), Block: (32, group_size, 1).
 template <typename T>
 __global__ __launch_bounds__(256) void QsaPrefillGqaImpl(
     const T *const __restrict__ query, const T *const __restrict__ key_cache,
     const T *const __restrict__ value_cache, const int32_t *const __restrict__ cache_position,
-    const int32_t query_token_count, const int32_t query_head_count,
-    const int32_t key_value_head_count, const int32_t cached_token_count,
-    const int32_t start_position, const int32_t indexer_budget, T *const __restrict__ output) {
+    const int32_t *const __restrict__ selected_blocks_all,
+    const int32_t *const __restrict__ selected_counts, const int32_t query_token_count,
+    const int32_t query_head_count, const int32_t key_value_head_count,
+    const int32_t cached_token_count, const int32_t start_position, const int32_t indexer_budget,
+    const int32_t compress_ratio, const int32_t max_selected_blocks,
+    T *const __restrict__ output) {
   const int32_t q_idx = static_cast<int32_t>(blockIdx.x);
   const int32_t kv_head = static_cast<int32_t>(blockIdx.y);
   const int32_t lane = static_cast<int32_t>(threadIdx.x);
@@ -230,7 +433,18 @@ __global__ __launch_bounds__(256) void QsaPrefillGqaImpl(
 
   const int32_t base_pos = cache_position != nullptr ? cache_position[0] : start_position;
   const int32_t key_limit = min(cached_token_count, base_pos + q_idx + 1);
-  const int32_t k_start = key_limit > indexer_budget ? (key_limit - indexer_budget) : 0;
+  const int32_t selected_block_count = selected_counts != nullptr ? selected_counts[q_idx] : 0;
+  const int32_t *const selected_blocks =
+      selected_blocks_all != nullptr
+          ? (selected_blocks_all +
+             static_cast<uint64_t>(q_idx) * static_cast<uint64_t>(max_selected_blocks))
+          : nullptr;
+  const int32_t dense_k_start = key_limit > indexer_budget ? (key_limit - indexer_budget) : 0;
+  const int32_t tail_base =
+      compress_ratio > 0 ? (key_limit / compress_ratio) * compress_ratio : key_limit;
+  const int32_t active_len = selected_block_count > 0
+                                 ? (selected_block_count * compress_ratio + (key_limit - tail_base))
+                                 : (key_limit - dense_k_start);
 
   float q_reg[8];
   float o_reg[8] = {};
@@ -265,13 +479,15 @@ __global__ __launch_bounds__(256) void QsaPrefillGqaImpl(
   float max_score = -1.0e38f;
   float sum_exp = 0.0f;
 
-  for (int32_t tile_begin = k_start; tile_begin < key_limit; tile_begin += kTileK) {
-    const int32_t tile_count = min(kTileK, key_limit - tile_begin);
+  for (int32_t tile_begin = 0; tile_begin < active_len; tile_begin += kTileK) {
+    const int32_t tile_count = min(kTileK, active_len - tile_begin);
     if (group_size >= 8) {
-      // Warps 0..3 load K[0..3], warps 4..7 load V[0..3] concurrently via 128-bit loads.
       const int32_t t_idx = sub_head & 3;
       if (t_idx < tile_count) {
-        const uint64_t kv_base = static_cast<uint64_t>(tile_begin + t_idx) * kv_stride +
+        const int32_t k_pos = QsaMapLogicalKeyPos(tile_begin + t_idx, selected_block_count,
+                                                  compress_ratio, tail_base, dense_k_start,
+                                                  selected_blocks);
+        const uint64_t kv_base = static_cast<uint64_t>(k_pos) * kv_stride +
                                  static_cast<uint64_t>(kv_head) * kHeadDim + lane * 8;
         if constexpr (sizeof(T) == 2U) {
           if (sub_head < 4) {
@@ -283,7 +499,10 @@ __global__ __launch_bounds__(256) void QsaPrefillGqaImpl(
       }
     } else {
       for (int32_t t_idx = sub_head; t_idx < tile_count; t_idx += group_size) {
-        const uint64_t kv_base = static_cast<uint64_t>(tile_begin + t_idx) * kv_stride +
+        const int32_t k_pos = QsaMapLogicalKeyPos(tile_begin + t_idx, selected_block_count,
+                                                  compress_ratio, tail_base, dense_k_start,
+                                                  selected_blocks);
+        const uint64_t kv_base = static_cast<uint64_t>(k_pos) * kv_stride +
                                  static_cast<uint64_t>(kv_head) * kHeadDim + lane * 8;
         if constexpr (sizeof(T) == 2U) {
           k_tile[t_idx][lane] = *reinterpret_cast<const uint4 *>(key_cache + kv_base);
@@ -311,7 +530,10 @@ __global__ __launch_bounds__(256) void QsaPrefillGqaImpl(
         dot = fmaf(q_reg[6], kf3.x, dot);
         dot = fmaf(q_reg[7], kf3.y, dot);
       } else {
-        const uint64_t kv_base = static_cast<uint64_t>(tile_begin + t_idx) * kv_stride +
+        const int32_t k_pos = QsaMapLogicalKeyPos(tile_begin + t_idx, selected_block_count,
+                                                  compress_ratio, tail_base, dense_k_start,
+                                                  selected_blocks);
+        const uint64_t kv_base = static_cast<uint64_t>(k_pos) * kv_stride +
                                  static_cast<uint64_t>(kv_head) * kHeadDim + lane * 8;
 #pragma unroll
         for (int32_t i = 0; i < 8; ++i) {
@@ -341,7 +563,10 @@ __global__ __launch_bounds__(256) void QsaPrefillGqaImpl(
         o_reg[6] = fmaf(prob, vf3.x, o_reg[6] * alpha);
         o_reg[7] = fmaf(prob, vf3.y, o_reg[7] * alpha);
       } else {
-        const uint64_t kv_base = static_cast<uint64_t>(tile_begin + t_idx) * kv_stride +
+        const int32_t k_pos = QsaMapLogicalKeyPos(tile_begin + t_idx, selected_block_count,
+                                                  compress_ratio, tail_base, dense_k_start,
+                                                  selected_blocks);
+        const uint64_t kv_base = static_cast<uint64_t>(k_pos) * kv_stride +
                                  static_cast<uint64_t>(kv_head) * kHeadDim + lane * 8;
 #pragma unroll
         for (int32_t i = 0; i < 8; ++i) {
@@ -361,15 +586,17 @@ __global__ __launch_bounds__(256) void QsaPrefillGqaImpl(
   }
 }
 
-// High-throughput Split-K + GQA-shared KV + 128-bit vectorized decode/verify attention (D=256).
+// High-throughput Split-K + GQA-shared KV decode/verify attention (D=256) reading Stage-1 blocks.
 // Grid: (key_value_head_count, partitions, query_token_count), Block: (32, group_size, 1).
 template <typename T>
 __global__ __launch_bounds__(256) void QsaDecodeSplitImpl(
     const T *const __restrict__ query, const T *const __restrict__ key_cache,
     const T *const __restrict__ value_cache, const int32_t *const __restrict__ cache_position,
-    const int32_t query_token_count, const int32_t query_head_count,
-    const int32_t key_value_head_count, const int32_t cached_token_count,
-    const int32_t start_position, const int32_t indexer_budget, const int32_t partitions,
+    const int32_t *const __restrict__ selected_blocks_all,
+    const int32_t *const __restrict__ selected_counts, const int32_t query_token_count,
+    const int32_t query_head_count, const int32_t key_value_head_count,
+    const int32_t cached_token_count, const int32_t start_position, const int32_t indexer_budget,
+    const int32_t compress_ratio, const int32_t max_selected_blocks, const int32_t partitions,
     float *const __restrict__ decode_partials) {
   const int32_t kv_head = static_cast<int32_t>(blockIdx.x);
   const int32_t part_idx = static_cast<int32_t>(blockIdx.y);
@@ -381,11 +608,21 @@ __global__ __launch_bounds__(256) void QsaDecodeSplitImpl(
 
   const int32_t base_pos = cache_position != nullptr ? cache_position[0] : start_position;
   const int32_t key_limit = min(cached_token_count, base_pos + q_idx + 1);
-  const int32_t k_start = key_limit > indexer_budget ? (key_limit - indexer_budget) : 0;
-  const int32_t active_len = key_limit - k_start;
+  const int32_t selected_block_count = selected_counts != nullptr ? selected_counts[q_idx] : 0;
+  const int32_t *const selected_blocks =
+      selected_blocks_all != nullptr
+          ? (selected_blocks_all +
+             static_cast<uint64_t>(q_idx) * static_cast<uint64_t>(max_selected_blocks))
+          : nullptr;
+  const int32_t dense_k_start = key_limit > indexer_budget ? (key_limit - indexer_budget) : 0;
+  const int32_t tail_base =
+      compress_ratio > 0 ? (key_limit / compress_ratio) * compress_ratio : key_limit;
+  const int32_t active_len = selected_block_count > 0
+                                 ? (selected_block_count * compress_ratio + (key_limit - tail_base))
+                                 : (key_limit - dense_k_start);
   const int32_t chunk = (active_len + partitions - 1) / partitions;
-  const int32_t part_begin = k_start + part_idx * chunk;
-  const int32_t part_end = min(key_limit, part_begin + chunk);
+  const int32_t part_begin = part_idx * chunk;
+  const int32_t part_end = min(active_len, part_begin + chunk);
 
   const uint64_t partial_base =
       ((static_cast<uint64_t>(q_idx) * query_head_count + static_cast<uint64_t>(q_head)) *
@@ -427,7 +664,9 @@ __global__ __launch_bounds__(256) void QsaDecodeSplitImpl(
   float max_score = -1.0e38f;
   float sum_exp = 0.0f;
 
-  for (int32_t k_pos = part_begin; k_pos < part_end; ++k_pos) {
+  for (int32_t logical_idx = part_begin; logical_idx < part_end; ++logical_idx) {
+    const int32_t k_pos = QsaMapLogicalKeyPos(logical_idx, selected_block_count, compress_ratio,
+                                              tail_base, dense_k_start, selected_blocks);
     const uint64_t kv_base =
         static_cast<uint64_t>(k_pos) * kv_stride + static_cast<uint64_t>(kv_head) * kHeadDim;
     if (sub_head == 0) {
@@ -506,26 +745,27 @@ __global__ __launch_bounds__(256) void QsaDecodeMergeImpl(
   }
   const uint64_t head_slot =
       static_cast<uint64_t>(q_idx) * query_head_count + static_cast<uint64_t>(q_head);
-  float global_max = -1.0e38f;
+  double global_max = -1.0e38;
   for (int32_t p = 0; p < partitions; ++p) {
     const uint64_t base = (head_slot * partitions + static_cast<uint64_t>(p)) * 258ULL;
     const float l = decode_partials[base + 257U];
     if (l > 0.0f) {
-      global_max = fmaxf(global_max, decode_partials[base + 256U]);
+      global_max = fmax(global_max, static_cast<double>(decode_partials[base + 256U]));
     }
   }
-  float acc = 0.0f;
-  float total_sum = 0.0f;
+  double acc = 0.0;
+  double total_sum = 0.0;
   for (int32_t p = 0; p < partitions; ++p) {
     const uint64_t base = (head_slot * partitions + static_cast<uint64_t>(p)) * 258ULL;
     const float l = decode_partials[base + 257U];
     if (l > 0.0f) {
-      const float scale = __expf(decode_partials[base + 256U] - global_max);
-      acc = fmaf(scale, decode_partials[base + d], acc);
-      total_sum = fmaf(scale, l, total_sum);
+      const double scale = exp(static_cast<double>(decode_partials[base + 256U]) - global_max);
+      acc = fma(scale, static_cast<double>(decode_partials[base + d]), acc);
+      total_sum = fma(scale, static_cast<double>(l), total_sum);
     }
   }
-  output[head_slot * 256U + d] = FromFloat<T>(total_sum > 0.0f ? (acc / total_sum) : 0.0f);
+  output[head_slot * 256U + d] =
+      FromFloat<T>(total_sum > 0.0 ? static_cast<float>(acc / total_sum) : 0.0f);
 }
 
 } // namespace qsa_kernel

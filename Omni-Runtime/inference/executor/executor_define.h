@@ -22,8 +22,8 @@ struct ActionResult final {
   int32_t action_size = 0;
 };
 
-using ModelRequest = std::variant<GenerationRequest, ActionRequest>;
-using ModelResult = std::variant<GenerationResult, ActionResult>;
+using ModelRequest = std::variant<GenerationRequest, ActionRequest, LogitsEvalRequest>;
+using ModelResult = std::variant<GenerationResult, ActionResult, LogitsEvalResult>;
 
 } // namespace inference
 } // namespace omni_runtime

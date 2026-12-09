@@ -21,6 +21,7 @@ public:
   bool Init(const std::string &config_path);
   bool Execute(const ModelRequest &request, ModelResult *const result);
   bool Generate(const GenerationRequest &request, GenerationResult *const result);
+  bool EvaluateLogits(const LogitsEvalRequest &request, LogitsEvalResult *const result);
   const std::string &compute_backend() const;
   const std::string &error_message() const;
   const Model *model() const;

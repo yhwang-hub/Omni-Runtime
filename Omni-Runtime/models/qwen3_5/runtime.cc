@@ -30,7 +30,8 @@ bool Qwen35Executor::AllocateStorage() {
   const size_t recurrent = static_cast<size_t>(c.recurrent_value_heads) * c.recurrent_head_size;
   const size_t channels =
       recurrent + 2U * static_cast<size_t>(c.recurrent_key_heads) * c.recurrent_head_size;
-  const size_t patches = capacity * v.merge_size * v.merge_size;
+  const size_t vision_capacity = std::min<size_t>(capacity, 3072U);
+  const size_t patches = vision_capacity * v.merge_size * v.merge_size;
   const size_t vision_hidden = patches * v.hidden_size;
   const size_t scalar_bytes = backend::ElementBytes(ComputeType());
   const size_t cache_bytes = c.has_fp8_weights ? scalar_bytes : sizeof(uint16_t);
@@ -90,7 +91,7 @@ bool Qwen35Executor::AllocateStorage() {
       {"vision_projected", vision_hidden * sizeof(float)},
       {"vision_feed_forward",
        patches * std::max(v.feed_forward_size, v.merged_hidden_size()) * sizeof(float)},
-      {"image_embedding", capacity * c.hidden_size * sizeof(float)},
+      {"image_embedding", vision_capacity * c.hidden_size * sizeof(float)},
   };
   for (const auto &[name, bytes] : workspaces) {
     const bool is_fixed_width =

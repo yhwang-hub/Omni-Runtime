@@ -10,6 +10,8 @@
 [多轮对话状态复用与聊天应用技术文档](multi_turn_and_chat_app.md)。
 多后端算子库分层架构（`kernels/api`、`KernelWorkspaceArena`、`KernelRegistry`、`cuda_primitives.cuh`）见
 [多后端算子库架构设计](kernels_architecture.md)。
+模型效果评估体系（Web 工作台「🎯 评估」、EvalScope 11 项基准、C++ PPL/KLD 量化保真度与 `qwen4-35b-A3B-fp8` 优化实战）见
+[模型效果评估体系与推理链路优化实战指南](model_evaluation_guide.md)。
 
 当前调用链为 `InferenceEngine → Model::Load/CreateExecutor → ModelExecutor`，
 processor/runner 通过组合复用。旧 Pipeline API、兼容头和量化模型代码目录已删除；
@@ -21,9 +23,14 @@ Executor 私有结构体，分配/复位操作为私有成员函数；`runtime.c
 ```bash
 bazel clean
 ./script/build.sh
+./script/run_test.sh --target //Omni-Runtime/inference/common/image_preprocessor:image_preprocessor_test --test-output errors
+./script/run_test.sh --target //Omni-Runtime/inference/common/logits_eval:logits_eval_test --test-output errors
 ./script/run_test.sh --target //example:qwen3_vl_inference_test --test-output all
 ./script/run_test.sh --target //example:qwen3.8_27B_nvfp4_inference_test --test-output all
-./script/run_test.sh
+./script/run_test.sh --target //example:qwen3.8_27B_fp8_inference_test --test-output all
+./script/run_test.sh --target //example:qwen4_35B_A3B_nvfp4_inference_test --test-output all
+./script/run_test.sh --target //example:qwen4_35B_A3B_fp8_inference_test --test-output all
+./script/run_chat.sh --model qwen4-35b-A3B-fp8 --port 8080
 ```
 
 本轮按此顺序实际验收：clean build 的 63 个目标成功，两个模型分别 5/5、3/3 通过，

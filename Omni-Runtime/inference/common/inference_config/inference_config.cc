@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 
@@ -70,6 +71,15 @@ bool InferenceConfig::Load(const std::string &file_path) {
                        false);
   }
   OMNI_RETURN_VAL_IF(model_name_.empty(), SetError("model_name is missing"));
+  const char *const override_context = std::getenv("OMNI_MAX_CONTEXT_TOKENS");
+  if (override_context != nullptr && override_context[0] != '\0') {
+    int32_t parsed_context = 0;
+    OMNI_RETURN_VAL_IF(!ParseNumber(std::string(override_context), &parsed_context) ||
+                           parsed_context <= 0 || parsed_context > 1048576,
+                       SetError("invalid OMNI_MAX_CONTEXT_TOKENS override: " +
+                                std::string(override_context)));
+    max_context_tokens_ = parsed_context;
+  }
   OMNI_RETURN_VAL_IF(max_context_tokens_ <= 0 || max_new_tokens_ <= 0 || gpu_layer_count_ < 0 ||
                          image_min_tokens_ <= 0,
                      SetError("inference capacity or legacy resource hint is invalid"));
@@ -207,6 +217,9 @@ ModelWeightType InferenceConfig::compute_type() const {
 }
 int32_t InferenceConfig::max_context_tokens() const {
   return max_context_tokens_;
+}
+void InferenceConfig::set_max_context_tokens(const int32_t max_context_tokens) {
+  max_context_tokens_ = max_context_tokens;
 }
 int32_t InferenceConfig::max_new_tokens() const {
   return max_new_tokens_;

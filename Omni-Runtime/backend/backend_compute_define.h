@@ -162,6 +162,16 @@ struct Fp8GemmLinear final {
   DeviceView output;
 };
 
+struct Fp8ChannelLinear final {
+  DeviceView input;
+  DeviceView weight;
+  DeviceView weight_scales;
+  int32_t rows;
+  int32_t inner;
+  int32_t columns;
+  DeviceView output;
+};
+
 struct CausalConv1d final {
   DeviceView input;
   DeviceView weight;
@@ -679,6 +689,25 @@ struct MoeNvfp4Ffn final {
   DeviceView output;
 };
 
+struct MoeFp8Ffn final {
+  DeviceView input;
+  DeviceView expert_ids;
+  DeviceView expert_weights;
+  DeviceView gate_weight;
+  DeviceView gate_scales;
+  DeviceView up_weight;
+  DeviceView up_scales;
+  DeviceView down_weight;
+  DeviceView down_scales;
+  DeviceView intermediate;
+  int32_t token_count;
+  int32_t expert_count;
+  int32_t top_k;
+  int32_t hidden_size;
+  int32_t intermediate_size;
+  DeviceView output;
+};
+
 struct SharedExpertGateAdd final {
   DeviceView routed_output;
   DeviceView shared_output;
@@ -767,12 +796,13 @@ using ComputeOperation =
                  NormalizeRopeCache, AdaRmsNorm, FlowStep, GatedAdd, SplitGatedQuery, FusedFfn,
                  MultiHeadAttention, PatchEmbedding, PatchMerge, ParallelLinear, QuantizedLinear,
                  QuantizedEmbedding, CausalConv1d, GatedDeltaNet, SigmoidGate, PartialMultiAxisRope,
-                 QuantizeActivation, Fp8Linear, Fp8GemmLinear, DSpineTapCopy, DSpineFillBlockIds,
+                 QuantizeActivation, Fp8Linear, Fp8GemmLinear, Fp8ChannelLinear, DSpineTapCopy,
+                 DSpineFillBlockIds,
                  DSpineContextRopeCache, DSpineDraftAttention, DSpineBridgeNorm, DSpineBridgeGate,
                  DSpineBridgeResidualNorm, DSpineTopkRefine, DSpineBuildTg, HyperConnectionExpand,
                  GroupedRmsNorm, HyperConnectionSiluScale, HyperConnectionMixReduce,
                  HyperConnectionCombine, PleNgramLookup, PleGateValue, DilatedCausalConv1dAdd,
-                 MoeTopkRouter, MoeNvfp4Ffn, SharedExpertGateAdd, QsaIndexCompress,
+                 MoeTopkRouter, MoeNvfp4Ffn, MoeFp8Ffn, SharedExpertGateAdd, QsaIndexCompress,
                  QsaSparseAttention, DFlashGroupedConv, DFlash2CandidateSelect>;
 
 struct ComputeNode final {

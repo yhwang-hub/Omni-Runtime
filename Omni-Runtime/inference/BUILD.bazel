@@ -130,6 +130,16 @@ cc_test(
 )
 
 cc_test(
+    name = "sampler_test",
+    srcs = ["sampling/sampler_test.cc"],
+    copts = ["-std=c++20"],
+    deps = [
+        ":inference",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "tokenizer_tests",
     srcs = ["tokenizer/tokenizer_test.cc"],
     copts = ["-std=c++20"],
