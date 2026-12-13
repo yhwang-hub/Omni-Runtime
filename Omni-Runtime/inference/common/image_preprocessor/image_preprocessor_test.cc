@@ -144,6 +144,60 @@ TEST(ImagePatchGridTest, RejectsInvalidAndOverflowingDimensionsWithoutChangingOu
   EXPECT_EQ(grid.token_count, 42);
 }
 
+TEST(ImagePatchGridTest, BoundsOversizedImagesAndResizesRgbBilinear) {
+  ImagePatchGrid grid;
+  // Within budget: unchanged from MakeGrid.
+  ASSERT_TRUE(ImagePreprocessor::MakeBoundedGrid(2048, 1365, 16, 2, 3072, &grid));
+  EXPECT_EQ(grid.merged_token_count, 2752);
+
+  // Oversized 6400x4800 (~30,000 merged tokens) clamped proportionally within 2048 tokens.
+  ASSERT_TRUE(ImagePreprocessor::MakeBoundedGrid(6400, 4800, 16, 2, 2048, &grid));
+  EXPECT_LE(grid.merged_token_count, 2048);
+  EXPECT_GT(grid.merged_token_count, 1800);
+  EXPECT_EQ(grid.width_patches % 2, 0);
+  EXPECT_EQ(grid.height_patches % 2, 0);
+
+  // Constant color image remains exact after ResizeRgbBilinear.
+  std::vector<uint8_t> src(4U * 4U * 3U);
+  for (size_t i = 0U; i < 16U; ++i) {
+    src[i * 3U + 0U] = 12U;
+    src[i * 3U + 1U] = 134U;
+    src[i * 3U + 2U] = 245U;
+  }
+  std::vector<uint8_t> dst;
+  ASSERT_TRUE(ImagePreprocessor::ResizeRgbBilinear(src, 4, 4, 2, 2, &dst));
+  ASSERT_EQ(dst.size(), 2U * 2U * 3U);
+  for (size_t i = 0U; i < 4U; ++i) {
+    EXPECT_EQ(dst[i * 3U + 0U], 12U);
+    EXPECT_EQ(dst[i * 3U + 1U], 134U);
+    EXPECT_EQ(dst[i * 3U + 2U], 245U);
+  }
+
+  // Constant color image remains exact after ResizeRgbBicubic and preserves high-contrast edges.
+  std::vector<uint8_t> bicubic_dst;
+  ASSERT_TRUE(ImagePreprocessor::ResizeRgbBicubic(src, 4, 4, 2, 2, &bicubic_dst));
+  ASSERT_EQ(bicubic_dst.size(), 2U * 2U * 3U);
+  for (size_t i = 0U; i < 4U; ++i) {
+    EXPECT_EQ(bicubic_dst[i * 3U + 0U], 12U);
+    EXPECT_EQ(bicubic_dst[i * 3U + 1U], 134U);
+    EXPECT_EQ(bicubic_dst[i * 3U + 2U], 245U);
+  }
+
+  std::vector<uint8_t> step_src(8U * 4U * 3U, 0U);
+  for (int32_t y = 0; y < 4; ++y) {
+    for (int32_t x = 4; x < 8; ++x) {
+      const size_t idx = (static_cast<size_t>(y) * 8U + static_cast<size_t>(x)) * 3U;
+      step_src[idx + 0U] = 240U;
+      step_src[idx + 1U] = 240U;
+      step_src[idx + 2U] = 240U;
+    }
+  }
+  ASSERT_TRUE(ImagePreprocessor::ResizeRgbBicubic(step_src, 8, 4, 4, 2, &bicubic_dst));
+  ASSERT_EQ(bicubic_dst.size(), 4U * 2U * 3U);
+  EXPECT_LE(bicubic_dst[0U], 5U);
+  EXPECT_GE(bicubic_dst[(3U) * 3U], 235U);
+}
+
 } // namespace
 } // namespace inference
 } // namespace omni_runtime

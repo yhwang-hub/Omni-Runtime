@@ -1,0 +1,39 @@
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "logits_eval",
+    srcs = ["logits_eval.cc"],
+    hdrs = [
+        "logits_eval.h",
+        "logits_eval_define.h",
+    ],
+    copts = ["-std=c++20"],
+    deps = [
+        "//Omni-Runtime/backend:device_define",
+        "//Omni-Runtime/inference/common/inference_define:inference_define",
+        "//Omni-Runtime/memory:memory",
+        "//Omni-Runtime/utils:utils",
+    ],
+)
+
+cc_library(
+    name = "logits_eval_runner",
+    srcs = ["logits_eval_runner.cc"],
+    hdrs = ["logits_eval_runner.h"],
+    copts = ["-std=c++20"],
+    deps = [
+        ":logits_eval",
+        "//Omni-Runtime/inference:engine",
+        "//Omni-Runtime/utils:utils",
+    ],
+)
+
+cc_test(
+    name = "logits_eval_test",
+    srcs = ["logits_eval_test.cc"],
+    copts = ["-std=c++20"],
+    deps = [
+        ":logits_eval",
+        "@googletest//:gtest_main",
+    ],
+)

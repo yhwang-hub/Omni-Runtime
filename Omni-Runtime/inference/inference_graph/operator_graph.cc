@@ -20,6 +20,7 @@ const std::unordered_map<std::string, backend::ComputeOperation> &Operations() {
       {"QuantizedLinear", backend::QuantizedLinear{}},
       {"Fp8Linear", backend::Fp8Linear{}},
       {"Fp8GemmLinear", backend::Fp8GemmLinear{}},
+      {"Fp8ChannelLinear", backend::Fp8ChannelLinear{}},
       {"QuantizeActivation", backend::QuantizeActivation{}},
       {"QuantizedEmbedding", backend::QuantizedEmbedding{}},
       {"CausalConv1d", backend::CausalConv1d{}},
@@ -63,6 +64,7 @@ const std::unordered_map<std::string, backend::ComputeOperation> &Operations() {
       {"DilatedCausalConv1dAdd", backend::DilatedCausalConv1dAdd{}},
       {"MoeTopkRouter", backend::MoeTopkRouter{}},
       {"MoeNvfp4Ffn", backend::MoeNvfp4Ffn{}},
+      {"MoeFp8Ffn", backend::MoeFp8Ffn{}},
       {"SharedExpertGateAdd", backend::SharedExpertGateAdd{}},
       {"QsaIndexCompress", backend::QsaIndexCompress{}},
       {"QsaSparseAttention", backend::QsaSparseAttention{}}};

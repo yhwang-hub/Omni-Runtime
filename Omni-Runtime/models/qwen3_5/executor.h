@@ -95,6 +95,7 @@ private:
   };
 
   bool RunDecodeStep(int32_t *const token, double *const elapsed_ms);
+  bool EvaluateLogits(const LogitsEvalRequest &request, LogitsEvalResult *const output);
   bool RunVerifyStep(const std::vector<int32_t> &input_tokens,
                      std::vector<int32_t> *const predictions, double *const elapsed_ms);
   bool CommitVerifyStep(const int32_t accepted_step_count, const int32_t next_token);

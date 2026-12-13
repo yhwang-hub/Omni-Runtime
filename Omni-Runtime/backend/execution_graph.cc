@@ -308,7 +308,8 @@ private:
               OMNI_COLLECT_WRITE(expert_ids)
               OMNI_COLLECT_WRITE(expert_weights)
             }
-            if constexpr (std::is_same_v<Operation, MoeNvfp4Ffn>) {
+            if constexpr (std::is_same_v<Operation, MoeNvfp4Ffn> ||
+                          std::is_same_v<Operation, MoeFp8Ffn>) {
               OMNI_COLLECT_WRITE(intermediate)
             }
             if constexpr (std::is_same_v<Operation, QsaSparseAttention>) {

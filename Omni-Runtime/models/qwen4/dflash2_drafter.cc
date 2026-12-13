@@ -84,6 +84,16 @@ bool DFlash2Model::SetError(const std::string &message) {
   return false;
 }
 
+std::string DFlash2Model::ScaleNameForWeight(const std::string &weight_name) {
+  static constexpr const char *kSuffix = ".weight";
+  const size_t suffix_len = std::strlen(kSuffix);
+  if (weight_name.size() >= suffix_len &&
+      weight_name.compare(weight_name.size() - suffix_len, suffix_len, kSuffix) == 0) {
+    return weight_name.substr(0U, weight_name.size() - suffix_len) + ".weight_scale";
+  }
+  return weight_name + "_scale";
+}
+
 int32_t DFlash2Model::FindTapIndex(const int32_t target_layer) const {
   // Layer k's output is captured at the input (block_input) of layer k + 1.
   for (size_t idx = 0U; idx < config_.target_layer_ids.size(); ++idx) {
@@ -133,13 +143,22 @@ bool DFlash2Model::Load(const std::string &gguf_path, const int32_t expected_hid
                      SetError("DFlash2 checkpoint geometry does not match target Qwen4 model"));
 
   WeightLoader loader;
-  q8_weights_.clear();
+  weight_formats_.clear();
+  std::vector<std::pair<std::string, uint64_t>> fp8_weights;
+  std::unordered_map<std::string, std::pair<uint32_t, std::vector<uint64_t>>> tensor_meta;
   for (const auto &tensor : serializer.model().tensors) {
+    tensor_meta.emplace(tensor.name, std::make_pair(tensor.type_id, tensor.dimensions));
     memory::BufferPtr buf;
-    if (IsQ8PackableDraftWeight(tensor.name) &&
-        tensor.type_id == static_cast<uint32_t>(util::GGUFTensorType::BFLOAT16) &&
-        tensor.dimensions.size() == 2U && tensor.dimensions[0] % 256U == 0U &&
-        backend->kind() == backend::BackendKind::kCuda) {
+    if (tensor.type_id == static_cast<uint32_t>(util::GGUFTensorType::FP8_E4M3) &&
+        tensor.dimensions.size() == 2U) {
+      OMNI_RETURN_VAL_IF(!loader.LoadEncoded(serializer, tensor.name, backend, &buf),
+                         SetError(loader.error_message()));
+      weight_formats_.emplace(tensor.name, WeightFormat::kFp8Channel);
+      fp8_weights.emplace_back(tensor.name, tensor.dimensions[1]);
+    } else if (IsQ8PackableDraftWeight(tensor.name) &&
+               tensor.type_id == static_cast<uint32_t>(util::GGUFTensorType::BFLOAT16) &&
+               tensor.dimensions.size() == 2U && tensor.dimensions[0] % 256U == 0U &&
+               backend->kind() == backend::BackendKind::kCuda) {
       std::vector<uint8_t> raw_bf16;
       OMNI_RETURN_VAL_IF(
           !serializer.ReadTensorBytes(tensor.name, 0U, tensor.storage_size_bytes, &raw_bf16),
@@ -152,13 +171,24 @@ bool DFlash2Model::Load(const std::string &gguf_path, const int32_t expected_hid
       buf = memory::Buffer::CreateDeviceBufferFromVector(backend, q8_bytes);
       OMNI_RETURN_VAL_IF(buf == nullptr,
                          SetError("cannot upload DFlash2 Q8_0 weight: " + tensor.name));
-      q8_weights_.insert(tensor.name);
+      weight_formats_.emplace(tensor.name, WeightFormat::kQ8_0);
     } else {
       OMNI_RETURN_VAL_IF(!loader.LoadEncoded(serializer, tensor.name, backend, &buf),
                          SetError(loader.error_message()));
+      weight_formats_.emplace(tensor.name, WeightFormat::kBFloat16);
     }
     *gpu_memory_bytes += buf->size_bytes();
     weights_.emplace(tensor.name, std::move(buf));
+  }
+  for (const auto &[weight_name, columns] : fp8_weights) {
+    const std::string scale_name = ScaleNameForWeight(weight_name);
+    const auto it = tensor_meta.find(scale_name);
+    OMNI_RETURN_VAL_IF(it == tensor_meta.end() ||
+                           it->second.first !=
+                               static_cast<uint32_t>(util::GGUFTensorType::FLOAT32) ||
+                           it->second.second.size() != 1U || it->second.second[0] != columns,
+                       SetError("missing or incompatible DFlash2 FP8 channel scale: " +
+                                scale_name));
   }
   is_loaded_ = true;
   return true;
@@ -274,10 +304,62 @@ bool DFlash2Drafter::Reset() {
   return true;
 }
 
+bool DFlash2Drafter::SaveState(StateSnapshot *const snapshot) const {
+  OMNI_RETURN_VAL_IF(snapshot == nullptr || backend_ == nullptr, false);
+  snapshot->ring_position = ring_position_host_;
+  snapshot->key_caches.clear();
+  snapshot->value_caches.clear();
+  snapshot->key_caches.reserve(rings_.size());
+  snapshot->value_caches.reserve(rings_.size());
+  size_t ignored_bytes = 0U;
+  for (const LayerRing &ring : rings_) {
+    memory::BufferPtr key_copy;
+    memory::BufferPtr value_copy;
+    OMNI_RETURN_VAL_IF(
+        !memory::AllocateDeviceBuffer(backend_, ring.key_cache->size_bytes(), &ignored_bytes,
+                                      &key_copy) ||
+            !memory::AllocateDeviceBuffer(backend_, ring.value_cache->size_bytes(), &ignored_bytes,
+                                          &value_copy) ||
+            !key_copy->CopyFromBuffer(*ring.key_cache) ||
+            !value_copy->CopyFromBuffer(*ring.value_cache),
+        false);
+    snapshot->key_caches.push_back(std::move(key_copy));
+    snapshot->value_caches.push_back(std::move(value_copy));
+  }
+  return true;
+}
+
+bool DFlash2Drafter::RestoreState(const StateSnapshot &snapshot) {
+  OMNI_RETURN_VAL_IF(snapshot.key_caches.size() != rings_.size() ||
+                         snapshot.value_caches.size() != rings_.size(),
+                     SetError("invalid DFlash2 snapshot layer count"));
+  for (size_t i = 0U; i < rings_.size(); ++i) {
+    OMNI_RETURN_VAL_IF(!rings_[i].key_cache->CopyFromBuffer(*snapshot.key_caches[i]) ||
+                           !rings_[i].value_cache->CopyFromBuffer(*snapshot.value_caches[i]),
+                       SetError("failed to restore DFlash2 ring KV cache"));
+  }
+  ring_position_host_ = snapshot.ring_position;
+  OMNI_RETURN_VAL_IF(
+      !buffers_.at("ring_position")->CopyFromHost(&ring_position_host_, sizeof(ring_position_host_)),
+      SetError("failed to restore DFlash2 ring position"));
+  return true;
+}
+
 backend::ComputeOperation DFlash2Drafter::MakeLinearOp(
     const std::string &weight_name, const backend::DeviceView &input, const int32_t rows,
     const int32_t inner, const int32_t columns, const backend::DeviceView &output) const {
-  if (model_.IsQ8Weight(weight_name)) {
+  const DFlash2Model::WeightFormat format = model_.GetWeightFormat(weight_name);
+  if (format == DFlash2Model::WeightFormat::kFp8Channel) {
+    return backend::Fp8ChannelLinear{
+        .input = input,
+        .weight = WeightView(weight_name),
+        .weight_scales = WeightView(DFlash2Model::ScaleNameForWeight(weight_name)),
+        .rows = rows,
+        .inner = inner,
+        .columns = columns,
+        .output = output};
+  }
+  if (format == DFlash2Model::WeightFormat::kQ8_0) {
     return backend::QuantizedLinear{
         .input = input,
         .weight = WeightView(weight_name),
@@ -345,18 +427,8 @@ bool DFlash2Drafter::PrepareAppendPlan(const backend::DeviceView &tapped_hidden,
                         .is_float_weight = true});
   for (int32_t layer = 0; layer < c.layer_count; ++layer) {
     const std::string p = "dflash2.blk." + std::to_string(layer) + ".";
-    push(backend::Linear{.input = ctx_hidden,
-                         .weight = WeightView(p + "attn_k.weight"),
-                         .rows = count,
-                         .inner = c.hidden_size,
-                         .columns = kv_dim,
-                         .output = ctx_k});
-    push(backend::Linear{.input = ctx_hidden,
-                         .weight = WeightView(p + "attn_v.weight"),
-                         .rows = count,
-                         .inner = c.hidden_size,
-                         .columns = kv_dim,
-                         .output = ctx_v});
+    push(MakeLinearOp(p + "attn_k.weight", ctx_hidden, count, c.hidden_size, kv_dim, ctx_k));
+    push(MakeLinearOp(p + "attn_v.weight", ctx_hidden, count, c.hidden_size, kv_dim, ctx_v));
     push(backend::DSpineContextRopeCache{
         .key = ctx_k,
         .value = ctx_v,
@@ -434,20 +506,10 @@ bool DFlash2Drafter::AppendContext(const backend::DeviceView &tapped_hidden,
     for (int32_t layer = 0; layer < c.layer_count; ++layer) {
       const std::string p = "dflash2.blk." + std::to_string(layer) + ".";
       OMNI_RETURN_VAL_IF(
-          !backend_->Compute(kType,
-                             backend::Linear{.input = ctx_hidden,
-                                             .weight = WeightView(p + "attn_k.weight"),
-                                             .rows = count,
-                                             .inner = c.hidden_size,
-                                             .columns = kv_dim,
-                                             .output = ctx_k}) ||
-              !backend_->Compute(kType,
-                                 backend::Linear{.input = ctx_hidden,
-                                                 .weight = WeightView(p + "attn_v.weight"),
-                                                 .rows = count,
-                                                 .inner = c.hidden_size,
-                                                 .columns = kv_dim,
-                                                 .output = ctx_v}) ||
+          !backend_->Compute(kType, MakeLinearOp(p + "attn_k.weight", ctx_hidden, count,
+                                                 c.hidden_size, kv_dim, ctx_k)) ||
+              !backend_->Compute(kType, MakeLinearOp(p + "attn_v.weight", ctx_hidden, count,
+                                                     c.hidden_size, kv_dim, ctx_v)) ||
               !backend_->Compute(
                   kType,
                   backend::DSpineContextRopeCache{
@@ -536,18 +598,10 @@ bool DFlash2Drafter::PrepareDraftPlan(const WeightStorage &target_embed_weight,
                                     .output = BufferView("conv_out")});
     push(MakeLinearOp(p + "attn_q.weight", BufferView("conv_out"), b, c.hidden_size, q_dim,
                       BufferView("q")));
-    push(backend::Linear{.input = BufferView("conv_out"),
-                         .weight = WeightView(p + "attn_k.weight"),
-                         .rows = b,
-                         .inner = c.hidden_size,
-                         .columns = kv_dim,
-                         .output = BufferView("k")});
-    push(backend::Linear{.input = BufferView("conv_out"),
-                         .weight = WeightView(p + "attn_v.weight"),
-                         .rows = b,
-                         .inner = c.hidden_size,
-                         .columns = kv_dim,
-                         .output = BufferView("v")});
+    push(MakeLinearOp(p + "attn_k.weight", BufferView("conv_out"), b, c.hidden_size, kv_dim,
+                      BufferView("k")));
+    push(MakeLinearOp(p + "attn_v.weight", BufferView("conv_out"), b, c.hidden_size, kv_dim,
+                      BufferView("v")));
     push(backend::DSpineDraftAttention{
         .query = BufferView("q"),
         .key = BufferView("k"),
