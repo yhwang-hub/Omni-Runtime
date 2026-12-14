@@ -84,9 +84,11 @@
 
       <!-- Artifact Live Preview Panel -->
       <aside class="side-panel" id="artifactPanel">
+        <div class="panel-resizer" id="artifactResizer" role="separator" aria-orientation="vertical" aria-label="调整预览面板宽度" title="左右拖动调整预览宽度（双击重置）"></div>
         <div class="side-panel-head">
           <strong id="artifactTitle">实时预览 (Artifact)</strong>
           <div style="display:flex;gap:6px;">
+            <button id="artifactExpandBtn" title="展开/还原预览面板宽度">⤢ 展开</button>
             <button id="artifactCopyBtn">复制</button>
             <button id="artifactDownloadBtn">下载</button>
             <button class="ghost" id="closeArtifactBtn">✕</button>

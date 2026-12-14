@@ -608,6 +608,123 @@
     $("artifactPanel").classList.add("open");
   }
 
+  function initArtifactPanelResize() {
+    const panel = $("artifactPanel");
+    const resizer = $("artifactResizer");
+    const expandBtn = $("artifactExpandBtn");
+    const container = $("view-chat");
+    if (!panel || !resizer || !container) return;
+
+    const DEFAULT_WIDTH = 440;
+    const MIN_WIDTH = 320;
+    const MIN_CHAT_WIDTH = 320;
+    const STORAGE_KEY = "omni_artifact_width";
+    let isExpanded = false;
+    let savedWidth = Number(localStorage.getItem(STORAGE_KEY)) || DEFAULT_WIDTH;
+
+    const clampWidth = (raw) => {
+      const containerW = container.getBoundingClientRect().width || window.innerWidth;
+      const maxW = Math.max(MIN_WIDTH, Math.floor(containerW - MIN_CHAT_WIDTH));
+      return Math.round(Math.min(Math.max(raw, MIN_WIDTH), maxW));
+    };
+
+    const syncExpandBtn = () => {
+      if (!expandBtn) return;
+      expandBtn.textContent = isExpanded ? "⤡ 还原" : "⤢ 展开";
+    };
+
+    const applyWidth = (width, persist = false) => {
+      const w = clampWidth(width);
+      panel.style.width = `${w}px`;
+      if (persist) {
+        savedWidth = w;
+        try { localStorage.setItem(STORAGE_KEY, String(w)); } catch (_) {}
+      }
+      return w;
+    };
+
+    if (localStorage.getItem(STORAGE_KEY)) {
+      applyWidth(savedWidth, false);
+    }
+
+    let dragging = false;
+    let startX = 0;
+    let startW = DEFAULT_WIDTH;
+    let activePointerId = null;
+
+    const endDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      resizer.classList.remove("dragging");
+      document.body.classList.remove("is-resizing-panel");
+      if (activePointerId !== null) {
+        try { resizer.releasePointerCapture(activePointerId); } catch (_) {}
+        activePointerId = null;
+      }
+      const finalW = panel.getBoundingClientRect().width;
+      if (finalW >= MIN_WIDTH) {
+        applyWidth(finalW, true);
+      }
+    };
+
+    resizer.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || window.innerWidth <= 900) return;
+      e.preventDefault();
+      dragging = true;
+      isExpanded = false;
+      syncExpandBtn();
+      startX = e.clientX;
+      startW = panel.getBoundingClientRect().width || DEFAULT_WIDTH;
+      activePointerId = e.pointerId;
+      resizer.classList.add("dragging");
+      document.body.classList.add("is-resizing-panel");
+      try { resizer.setPointerCapture(e.pointerId); } catch (_) {}
+    });
+
+    window.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      const delta = startX - e.clientX;
+      applyWidth(startW + delta, false);
+    });
+
+    window.addEventListener("pointerup", endDrag);
+    window.addEventListener("pointercancel", endDrag);
+    window.addEventListener("blur", endDrag);
+
+    resizer.addEventListener("dblclick", () => {
+      isExpanded = false;
+      syncExpandBtn();
+      savedWidth = DEFAULT_WIDTH;
+      try { localStorage.removeItem(STORAGE_KEY); } catch (_) {}
+      applyWidth(DEFAULT_WIDTH, false);
+    });
+
+    if (expandBtn) {
+      expandBtn.onclick = () => {
+        if (!isExpanded) {
+          savedWidth = Math.round(panel.getBoundingClientRect().width) || savedWidth;
+          const containerW = container.getBoundingClientRect().width || window.innerWidth;
+          isExpanded = true;
+          applyWidth(Math.round(containerW * 0.72), false);
+        } else {
+          isExpanded = false;
+          applyWidth(savedWidth || DEFAULT_WIDTH, false);
+        }
+        syncExpandBtn();
+      };
+    }
+
+    window.addEventListener("resize", () => {
+      if (window.innerWidth <= 900 || !panel.classList.contains("open")) return;
+      if (isExpanded) {
+        const containerW = container.getBoundingClientRect().width || window.innerWidth;
+        applyWidth(Math.round(containerW * 0.72), false);
+      } else if (panel.style.width) {
+        applyWidth(parseFloat(panel.style.width) || DEFAULT_WIDTH, false);
+      }
+    });
+  }
+
   /* -------------------- Health & Model Switching -------------------- */
   function applyHealth(data) {
     state.model = data.model || "omni-model";
@@ -1005,6 +1122,7 @@
       $("artifactPanel").classList.toggle("open");
     };
     $("closeArtifactBtn").onclick = () => $("artifactPanel").classList.remove("open");
+    initArtifactPanelResize();
     $("artifactCopyBtn").onclick = () => {
       if (state.artifact) navigator.clipboard.writeText(state.artifact.code).then(() => toast("已复制预览源码", "ok"));
     };
