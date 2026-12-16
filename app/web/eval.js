@@ -45,6 +45,19 @@
     $("evalLongCtx").value = p.long_context_size ?? 2048;
     $("evalChkSpecAb").checked = !!p.enable_spec_ab;
     $("evalChkCacheAb").checked = !!p.enable_cache_ab;
+    $("evalChkThinkAb").checked = !!p.enable_thinking_ab;
+    $("evalChkNiah").checked = !!p.enable_niah;
+    $("evalNiahLengths").value = (p.niah_lengths || [4096, 8192]).join(",");
+    $("evalChkPerfLadder").checked = !!p.enable_perf_ladder;
+    $("evalPerfLengths").value = (p.perf_lengths || [512, 2048, 8192]).join(",");
+    $("evalChkToolJson").checked = !!p.enable_tool_json;
+    $("evalChkMultiturn").checked = !!p.enable_multiturn;
+    $("evalChkVisionRobust").checked = !!p.enable_vision_robust;
+    $("evalChkEnableThinking").checked = p.eval_enable_thinking !== false;
+    $("evalTemp").value = p.eval_temperature ?? 0;
+    $("evalTopP").value = p.eval_top_p ?? 1.0;
+    $("evalPenalty").value = p.eval_presence_penalty ?? 0;
+    if ($("evalGoldenSelect")) $("evalGoldenSelect").value = p.golden_set_id || "";
     $("evalLimit").value = p.limit ?? 3;
     $("evalMaxTokens").value = p.max_tokens ?? 3072;
 
@@ -56,6 +69,20 @@
     document.querySelectorAll("input[data-eval-group='vlm']").forEach((el) => {
       el.checked = vlmSet.has(el.value);
     });
+  }
+
+  function renderGoldenSelect(sets) {
+    const sel = $("evalGoldenSelect");
+    if (!sel) return;
+    const prev = sel.value;
+    sel.innerHTML =
+      `<option value="">不运行自定义回归集</option>` +
+      (sets || [])
+        .map((s) => `<option value="${esc(s.id)}">${esc(s.name)} (${s.count} 题)</option>`)
+        .join("");
+    if (prev && Array.from(sel.options).some((o) => o.value === prev)) {
+      sel.value = prev;
+    }
   }
 
   function renderDatasetChips(containerId, list, group) {
@@ -101,6 +128,8 @@
       `<option value="">不对比参考模型</option>` +
       (data.models || []).map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
     refSel.value = prevRef;
+
+    renderGoldenSelect(data.golden_sets || []);
 
     const presetSel = $("evalPresetSelect");
     if (!presetSel.options.length) {
@@ -222,6 +251,111 @@
       </svg>`;
   }
 
+  function renderPerfLadderSvg(points) {
+    if (!points || !points.length) return "";
+    const w = 460;
+    const h = 156;
+    const padL = 48;
+    const padR = 48;
+    const padT = 22;
+    const padB = 28;
+    const spanX = w - padL - padR;
+    const spanY = h - padT - padB;
+    const maxTtft = Math.max(100, ...points.map((p) => p.ttft_ms)) * 1.12;
+    const maxDec = Math.max(10, ...points.map((p) => p.decode_tps)) * 1.15;
+
+    const ttftPts = points.map((p, i) => ({
+      x: padL + (points.length === 1 ? spanX / 2 : (i / (points.length - 1)) * spanX),
+      y: padT + spanY - (p.ttft_ms / maxTtft) * spanY,
+      p,
+    }));
+    const decPts = points.map((p, i) => ({
+      x: padL + (points.length === 1 ? spanX / 2 : (i / (points.length - 1)) * spanX),
+      y: padT + spanY - (p.decode_tps / maxDec) * spanY,
+      p,
+    }));
+    const ttftPoly = ttftPts.map((q) => `${q.x.toFixed(1)},${q.y.toFixed(1)}`).join(" ");
+    const decPoly = decPts.map((q) => `${q.x.toFixed(1)},${q.y.toFixed(1)}`).join(" ");
+    const labels = ttftPts
+      .map(
+        (q, i) => `
+      <circle cx="${q.x.toFixed(1)}" cy="${q.y.toFixed(1)}" r="3.6" fill="var(--warn)"></circle>
+      <text x="${q.x.toFixed(1)}" y="${Math.max(12, q.y - 7).toFixed(1)}" text-anchor="middle" fill="var(--warn)" font-size="10">${Math.round(q.p.ttft_ms)}ms</text>
+      <circle cx="${decPts[i].x.toFixed(1)}" cy="${decPts[i].y.toFixed(1)}" r="3.6" fill="var(--success)"></circle>
+      <text x="${decPts[i].x.toFixed(1)}" y="${Math.min(h - 22, decPts[i].y + 14).toFixed(1)}" text-anchor="middle" fill="var(--success)" font-size="10">${q.p.decode_tps.toFixed(0)} t/s</text>
+      <text x="${q.x.toFixed(1)}" y="${h - 7}" text-anchor="middle" fill="var(--muted)" font-size="10.5">${q.p.prompt_tokens >= 1000 ? `${(q.p.prompt_tokens / 1000).toFixed(1)}K` : q.p.prompt_tokens}</text>`
+      )
+      .join("");
+    return `
+      <div class="card-sub" style="display:flex;gap:14px;margin-top:2px;">
+        <span style="color:var(--warn);">● TTFT 首字延迟 (ms)</span>
+        <span style="color:var(--success);">● Decode 吞吐 (tok/s)</span>
+      </div>
+      <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:156px;display:block;margin-top:2px;">
+        <line x1="${padL - 12}" y1="${padT + spanY}" x2="${w - padR + 12}" y2="${padT + spanY}" stroke="var(--border)" />
+        <polyline fill="none" stroke="var(--warn)" stroke-width="2" points="${ttftPoly}" />
+        <polyline fill="none" stroke="var(--success)" stroke-width="2" points="${decPoly}" />
+        ${labels}
+      </svg>`;
+  }
+
+  function renderNiahCard(niah) {
+    const lengths = niah.lengths || [];
+    const depths = niah.depths || [];
+    const cellMap = new Map();
+    for (const c of niah.cells || []) {
+      cellMap.set(`${c.target_length}:${c.depth_pct}`, c);
+    }
+    const ci = niah.ci95 || {};
+    const head = `<tr><th class="nowrap">长度 (tok)</th>${depths.map((d) => `<th style="text-align:center;">${d}% 深度</th>`).join("")}<th class="nowrap">召回</th></tr>`;
+    const rows = lengths
+      .map((len) => {
+        const cols = depths
+          .map((d) => {
+            const c = cellMap.get(`${len}:${d}`);
+            if (!c) return `<td class="niah-cell">-</td>`;
+            const tip = `实测 ${c.prompt_tokens} tok | TTFT ${c.ttft_ms}ms | Decode ${c.decode_tps} tok/s | 输出: ${c.output || "(空)"}`;
+            return `<td title="${esc(tip)}"><div class="niah-cell ${c.passed ? "pass" : "miss"}">${c.passed ? "✓ 命中" : "✕ 漏检"}</div></td>`;
+          })
+          .join("");
+        const lr = (niah.by_length || {})[String(len)];
+        return `<tr><td class="nowrap"><strong>${len >= 1024 ? `${Math.round(len / 1024)}K` : len}</strong></td>${cols}<td class="nowrap"><strong>${pct(lr, 0)}</strong></td></tr>`;
+      })
+      .join("");
+    return `
+      <div class="card">
+        <div class="card-label">长上下文大海捞针 (NIAH) 热力图 · 总召回 <strong>${pct(niah.recall, 1)}</strong><span class="ci-sub">(±${pct(ci.half_width, 1)}, ${niah.passed_cells}/${niah.total_cells})</span></div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>${head}</thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+        <div class="card-sub">悬停格点可查看实际 Prompt Token 数、TTFT 与模型回复；验证 QSA Stage-1 稀疏检索有效性。</div>
+      </div>`;
+  }
+
+  function renderPerfLadderCard(perf) {
+    const pts = perf.points || [];
+    const rows = pts
+      .map(
+        (p) =>
+          `<tr><td class="nowrap"><strong>${p.prompt_tokens}</strong></td><td>${num(p.ttft_ms, 0)} ms</td><td>${num(p.prefill_tps, 0)}</td><td><strong>${num(p.decode_tps, 1)}</strong></td><td>${num(p.tpot_ms, 1)} ms</td><td>${num(p.avg_tau, 2)}</td><td>${num(p.gpu_memory_gb, 2)} GiB</td></tr>`
+      )
+      .join("");
+    return `
+      <div class="card">
+        <div class="card-label">性能阶梯压测 (TTFT / Prefill / Decode TPOT / 峰值显存 ${num(perf.peak_gpu_memory_gb, 2)} GiB)</div>
+        ${renderPerfLadderSvg(pts)}
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th class="nowrap">Prompt tok</th><th>TTFT</th><th class="nowrap">Prefill t/s</th><th class="nowrap">Decode t/s</th><th>TPOT</th><th>τ</th><th>VRAM</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+      </div>`;
+  }
+
   function renderSelectedRun() {
     const run = evalState.selectedRun;
     if (!run) return;
@@ -244,7 +378,9 @@
 
     const res = run.results || {};
     const hasAnyResult =
-      res.ppl || res.long_context_ppl || (res.benchmarks && res.benchmarks.length > 0) ||
+      res.ppl || res.long_context_ppl || res.niah || res.perf_ladder ||
+      (res.native_suites && res.native_suites.length > 0) ||
+      (res.benchmarks && res.benchmarks.length > 0) ||
       (res.mechanism_ab && Object.keys(res.mechanism_ab).length > 0);
     $("evalResultArea").style.display = hasAnyResult ? "" : "none";
     if (!hasAnyResult) return;
@@ -255,7 +391,10 @@
         : run.status === "running"
         ? '<span class="badge">评估中</span>'
         : `<span class="badge warn">${esc(run.status)}</span>`;
-    $("evalResultHeading").innerHTML = `${esc(run.model)} 评估报告 ${statusBadge} <span class="card-sub" style="margin-left:8px;">${esc(run.started_at_str || "")} · 耗时 ${run.duration_sec || 0}s</span>`;
+    const cfg = run.config || {};
+    const tierNote = cfg.context_tier ? ` · 档位 ${cfg.context_tier}` : "";
+    const stratNote = cfg.eval_enable_thinking === false ? " · 直出模式" : (cfg.eval_temperature > 0 ? ` · temp=${cfg.eval_temperature}` : "");
+    $("evalResultHeading").innerHTML = `${esc(run.model)} 评估报告 ${statusBadge} <span class="card-sub" style="margin-left:8px;">${esc(run.started_at_str || "")} · 耗时 ${run.duration_sec || 0}s${esc(tierNote)}${esc(stratNote)}</span>`;
 
     // 0. Human-readable Evaluation Report Summary
     const summaryCard = $("evalSummaryCard");
@@ -334,6 +473,33 @@
         sub: `复读循环 ${pct(ov.repetition_loop_rate, 1)} · 均吞吐 ${num(ov.avg_output_tps, 1)} tok/s`,
       });
     }
+    if (ov.niah_recall !== undefined) {
+      const maxLen = Math.max(...((res.niah && res.niah.lengths) || [0]));
+      kpis.push({
+        label: "大海捞针 (NIAH) ↑",
+        val: pct(ov.niah_recall, 1),
+        sub: `最高 ${maxLen >= 1024 ? `${Math.round(maxLen / 1024)}K` : maxLen} tok · ${res.niah?.passed_cells || 0}/${res.niah?.total_cells || 0} 命中`,
+      });
+    }
+    if (ov.native_avg_score !== undefined) {
+      const parts = [];
+      if (ov.tool_json_score !== undefined) parts.push(`工具/JSON ${pct(ov.tool_json_score, 0)}`);
+      if (ov.multiturn_score !== undefined) parts.push(`多轮 ${pct(ov.multiturn_score, 0)}`);
+      if (ov.vision_robust_score !== undefined) parts.push(`视觉 ${pct(ov.vision_robust_score, 0)}`);
+      if (ov.golden_set_score !== undefined) parts.push(`回归集 ${pct(ov.golden_set_score, 0)}`);
+      kpis.push({
+        label: "工程专项套件 ↑",
+        val: pct(ov.native_avg_score, 1),
+        sub: parts.join(" · "),
+      });
+    }
+    if (ov.peak_gpu_memory_gb !== undefined) {
+      kpis.push({
+        label: "阶梯压测 (TTFT / VRAM)",
+        val: `${num(ov.peak_gpu_memory_gb, 1)} GiB`,
+        sub: `TTFT ${num(ov.short_ttft_ms, 0)}→${num(ov.long_ttft_ms, 0)}ms · 最低 Decode ${num(ov.ladder_min_decode_tps, 1)} t/s`,
+      });
+    }
     $("evalKpiCards").innerHTML = kpis
       .map(
         (k) => `
@@ -395,10 +561,21 @@
     $("evalDetailGrid").innerHTML = detailCards.join("");
     $("evalDetailGrid").style.display = detailCards.length ? "" : "none";
 
+    // 2.2 Long-context NIAH Heatmap + Performance Ladder Grid
+    const lpCards = [];
+    if (res.niah && res.niah.cells && res.niah.cells.length) {
+      lpCards.push(renderNiahCard(res.niah));
+    }
+    if (res.perf_ladder && res.perf_ladder.points && res.perf_ladder.points.length) {
+      lpCards.push(renderPerfLadderCard(res.perf_ladder));
+    }
+    $("evalLongPerfGrid").innerHTML = lpCards.join("");
+    $("evalLongPerfGrid").style.display = lpCards.length ? "" : "none";
+
     // 2.5 Mechanism A/B dedicated full-width card
     const mech = res.mechanism_ab || {};
     const mechCard = $("evalMechCard");
-    if (mech.speculative || mech.prefix_cache) {
+    if (mech.speculative || mech.prefix_cache || mech.thinking) {
       const rows = [];
       if (mech.speculative) {
         const sp = mech.speculative;
@@ -412,17 +589,63 @@
           `<tr><td class="nowrap"><strong>多轮 Prefix Cache A/B</strong></td><td>${pct(pc.exact_match_rate, 1)}</td><td>${num(pc.avg_word_f1, 4)}</td><td>命中缓存 ${pc.cached_prefix_tokens} tok (Prefill ${pc.fresh_prefill_ms}ms → ${pc.cached_prefill_ms}ms)</td></tr>`
         );
       }
+      if (mech.thinking) {
+        const th = mech.thinking;
+        rows.push(
+          `<tr><td class="nowrap"><strong>思考模式 ON/OFF A/B</strong></td><td>ON ${pct(th.think_accuracy, 0)} / OFF ${pct(th.fast_accuracy, 0)}</td><td>-</td><td>Token ${num(th.avg_think_tokens, 0)} → ${num(th.avg_fast_tokens, 0)} · 直出提速 <strong>${th.latency_speedup}x</strong></td></tr>`
+        );
+      }
       mechCard.innerHTML = `
-        <div class="card-label">引擎机制无损回归 (A/B)</div>
+        <div class="card-label">引擎机制与策略对比 (A/B)</div>
         <div class="table-wrap">
           <table class="data-table">
-            <thead><tr><th>机制</th><th>精确一致率</th><th>平均 WordF1</th><th>性能与缓存收益</th></tr></thead>
+            <thead><tr><th>机制</th><th>一致率 / 准确率</th><th>平均 WordF1</th><th>性能与成本收益</th></tr></thead>
             <tbody>${rows.join("")}</tbody>
           </table>
         </div>`;
       mechCard.style.display = "";
     } else {
       mechCard.style.display = "none";
+    }
+
+    // 2.8 Native engineering capability suites (Tool/JSON, Multi-Turn, Vision Robustness, Golden Set)
+    const nativeSuites = res.native_suites || [];
+    const nativeCard = $("evalNativeSuitesCard");
+    if (nativeSuites.length) {
+      const sRows = nativeSuites
+        .map((s, idx) => {
+          if (s.status === "failed") {
+            return `<tr><td><strong>${esc(s.title || s.name)}</strong></td><td><span class="badge err">失败</span></td><td colspan="4" style="color:var(--danger);font-size:12px;">${esc((s.error || "").slice(0, 180))}</td></tr>`;
+          }
+          const ci = s.ci95 || {};
+          const extra =
+            s.name === "tool_json"
+              ? `JSON 合法 ${pct(s.json_valid_rate, 0)} · 工具参数 ${pct(s.tool_call_accuracy, 0)}`
+              : s.name === "vision_robust"
+              ? `同图 ViT 缓存命中: ${s.vit_cache_hit ? "✓" : "✕"}`
+              : `${s.passed}/${s.n_samples} 通过`;
+          return `
+            <tr>
+              <td><strong>${esc(s.title || s.name)}</strong></td>
+              <td><strong>${pct(s.score, 1)}</strong><span class="ci-sub">±${pct(ci.half_width, 1)}</span></td>
+              <td>${s.passed || 0} / ${s.n_samples || 0}</td>
+              <td>${esc(extra)}</td>
+              <td class="nowrap">${num(s.latency_p50_sec, 2)}s / ${num(s.latency_p95_sec, 2)}s</td>
+              <td><button onclick="window.OmniEval.showNativeBadCases(${idx})">🔍 Bad Cases (${(s.bad_cases || []).length})</button></td>
+            </tr>`;
+        })
+        .join("");
+      nativeCard.innerHTML = `
+        <div class="card-label">工程专项能力套件（工具调用 / 多轮记忆 / 视觉边界鲁棒性 / 自定义业务回归）</div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>专项套件</th><th>得分 (±95% CI)</th><th>通过数</th><th>细分指标</th><th>P50/P95 延迟</th><th>抽查</th></tr></thead>
+            <tbody>${sRows}</tbody>
+          </table>
+        </div>`;
+      nativeCard.style.display = "";
+    } else {
+      nativeCard.style.display = "none";
     }
 
     // 3. Benchmarks table
@@ -436,20 +659,25 @@
             <td><span class="badge">${esc(b.group)}</span></td>
             <td><strong>${esc(b.dataset)}</strong></td>
             <td><span class="badge err">失败</span></td>
-            <td colspan="5" style="color:var(--danger);font-size:12px;">${esc((b.error || "执行异常").slice(0, 180))}</td>
+            <td colspan="6" style="color:var(--danger);font-size:12px;">${esc((b.error || "执行异常").slice(0, 180))}</td>
             <td>-</td>
           </tr>`;
         }
+        const ci = b.ci95;
+        const ciHtml = ci && typeof ci.half_width === "number" ? `<span class="ci-sub">±${pct(ci.half_width, 1)}</span>` : "";
+        const p50 = b.latency_p50_sec ?? b.avg_latency_sec;
+        const p95 = b.latency_p95_sec ?? b.avg_latency_sec;
         return `
           <tr>
             <td><span class="badge">${esc(b.group)}</span></td>
             <td><strong>${esc(b.dataset)}</strong></td>
-            <td><strong>${pct(b.score)}</strong></td>
+            <td class="nowrap"><strong>${pct(b.score)}</strong>${ciHtml}</td>
             <td>${b.n_samples || 0}</td>
             <td>${pct(b.truncation_rate, 1)}</td>
             <td>${pct(b.repetition_loop_rate, 1)}</td>
             <td>${Math.round(b.avg_output_tokens || 0)}</td>
             <td>${num(b.avg_output_tps, 1)}</td>
+            <td class="nowrap">${num(p50, 1)}s / ${num(p95, 1)}s</td>
             <td><button onclick="window.OmniEval.showBadCases(${idx})">🔍 Bad Cases (${(b.bad_cases || []).length})</button></td>
           </tr>`;
       })
@@ -457,24 +685,20 @@
     $("evalBadCasesCard").style.display = "none";
   }
 
-  function showBadCases(benchIdx) {
-    const run = evalState.selectedRun;
-    if (!run || !run.results || !run.results.benchmarks) return;
-    const b = run.results.benchmarks[benchIdx];
-    if (!b) return;
-    $("evalBadCasesTitle").textContent = `${b.dataset} Bad Cases 抽查（共 ${(b.bad_cases || []).length} 条）`;
+  function renderBadCasesList(title, badCases) {
+    $("evalBadCasesTitle").textContent = `${title} Bad Cases 抽查（共 ${(badCases || []).length} 条）`;
     const body = $("evalBadCasesBody");
-    if (!b.bad_cases || !b.bad_cases.length) {
-      body.innerHTML = `<div class="card-sub">该数据集所有样本均答对且无截断/复读！</div>`;
+    if (!badCases || !badCases.length) {
+      body.innerHTML = `<div class="card-sub">该套件所有样本均通过且无截断/复读！</div>`;
     } else {
-      body.innerHTML = b.bad_cases
+      body.innerHTML = badCases
         .map(
           (c) => `
         <div class="bad-case-item">
           <div class="bad-case-meta">
             <span class="badge">${esc(c.subset)} #${esc(c.index)}</span>
-            <span>标答: <strong>${esc(c.target)}</strong></span>
-            <span>提取: <strong>${esc(c.extracted || "(空)")}</strong></span>
+            <span>期望/规则: <strong>${esc(c.target)}</strong></span>
+            <span>提取/原因: <strong>${esc(c.extracted || "(空)")}</strong></span>
             ${c.is_truncated ? '<span class="badge warn">已截断</span>' : ""}
             ${c.is_loop ? '<span class="badge warn">疑似复读</span>' : ""}
           </div>
@@ -485,6 +709,22 @@
     }
     $("evalBadCasesCard").style.display = "";
     $("evalBadCasesCard").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  function showBadCases(benchIdx) {
+    const run = evalState.selectedRun;
+    if (!run || !run.results || !run.results.benchmarks) return;
+    const b = run.results.benchmarks[benchIdx];
+    if (!b) return;
+    renderBadCasesList(b.dataset, b.bad_cases || []);
+  }
+
+  function showNativeBadCases(suiteIdx) {
+    const run = evalState.selectedRun;
+    if (!run || !run.results || !run.results.native_suites) return;
+    const s = run.results.native_suites[suiteIdx];
+    if (!s) return;
+    renderBadCasesList(s.title || s.name, s.bad_cases || []);
   }
 
   function renderHistoryTable() {
@@ -531,12 +771,15 @@
     const rows = chosen
       .map((r) => {
         const ov = r.overall || {};
+        const tier = r.config?.context_tier || "-";
         return `<tr>
-          <td><strong>${esc(r.model)}</strong><div class="card-sub">${esc(r.started_at_str)}</div></td>
+          <td><strong>${esc(r.model)}</strong><div class="card-sub">${esc(r.started_at_str)} · ${esc(tier)}</div></td>
           <td>${ov.ppl !== undefined ? num(ov.ppl, 4) : "-"}</td>
           <td>${ov.mean_kld_nats !== undefined ? num(ov.mean_kld_nats, 5) : "-"}</td>
+          <td>${ov.niah_recall !== undefined ? pct(ov.niah_recall, 1) : "-"}</td>
           <td>${ov.text_avg_score !== undefined ? pct(ov.text_avg_score) : "-"}</td>
           <td>${ov.vlm_avg_score !== undefined ? pct(ov.vlm_avg_score) : "-"}</td>
+          <td>${ov.native_avg_score !== undefined ? pct(ov.native_avg_score, 1) : "-"}</td>
           <td>${ov.spec_speedup !== undefined ? `${ov.spec_speedup}x` : "-"}</td>
           <td>${ov.truncation_rate !== undefined ? pct(ov.truncation_rate, 1) : "-"}</td>
           <td>${ov.avg_output_tps !== undefined ? `${num(ov.avg_output_tps, 1)} tok/s` : "-"}</td>
@@ -545,11 +788,71 @@
       .join("");
     box.innerHTML = `
       <div class="card-label">多模型横向对比（已选 ${chosen.length} 条）</div>
-      <table class="data-table">
-        <thead><tr><th>模型</th><th>PPL ↓</th><th>Mean KLD ↓</th><th>纯文本均分 ↑</th><th>VLM 均分 ↑</th><th>投机加速</th><th>截断率 ↓</th><th>吞吐 ↑</th></tr></thead>
-        <tbody>${rows}</tbody>
-      </table>`;
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>模型 / 档位</th><th>PPL ↓</th><th>Mean KLD ↓</th><th>NIAH ↑</th><th>纯文本 ↑</th><th>VLM ↑</th><th>专项套件 ↑</th><th>投机加速</th><th>截断率 ↓</th><th>吞吐 ↑</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>`;
     box.style.display = "";
+  }
+
+  async function loadSelectedGoldenIntoEditor() {
+    const sid = $("evalGoldenSelect").value;
+    if (!sid) {
+      $("goldenSetId").value = "";
+      $("goldenSetName").value = "";
+      $("goldenCasesInput").value = "";
+      return;
+    }
+    const res = await fetch(`/v1/eval/golden-sets/${encodeURIComponent(sid)}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    const gs = data.golden_set;
+    if (!gs) return;
+    $("goldenSetId").value = gs.id || "";
+    $("goldenSetName").value = gs.name || "";
+    $("goldenCasesInput").value = (gs.cases || []).map((c) => JSON.stringify(c)).join("\n");
+  }
+
+  async function saveGoldenSet() {
+    const id = $("goldenSetId").value.trim();
+    const name = $("goldenSetName").value.trim() || id;
+    const rawCases = $("goldenCasesInput").value.trim();
+    if (!id || !rawCases) {
+      notify("请填写题库 ID 和至少一条 JSONL 用例", "err");
+      return;
+    }
+    try {
+      const res = await fetch("/v1/eval/golden-sets", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id, name, cases: rawCases }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error?.message || "保存失败");
+      renderGoldenSelect(data.golden_sets || []);
+      $("evalGoldenSelect").value = data.golden_set.id;
+      notify(`已保存自定义回归集 ${data.golden_set.name} (${data.golden_set.cases.length} 题)`, "ok");
+    } catch (err) {
+      notify("保存回归集失败: " + err.message, "err");
+    }
+  }
+
+  async function deleteGoldenSet() {
+    const id = $("goldenSetId").value.trim() || $("evalGoldenSelect").value;
+    if (!id) return;
+    const res = await fetch(`/v1/eval/golden-sets/${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (!res.ok) {
+      notify("删除回归集失败", "err");
+      return;
+    }
+    await loadPresets();
+    $("evalGoldenSelect").value = "";
+    $("goldenSetId").value = "";
+    $("goldenSetName").value = "";
+    $("goldenCasesInput").value = "";
+    notify(`已删除回归集 ${id}`, "ok");
   }
 
   async function startEvaluation() {
@@ -566,6 +869,19 @@
       long_bucket_size: Math.max(256, Math.floor((Number($("evalLongCtx").value) || 2048) / 4)),
       enable_spec_ab: $("evalChkSpecAb").checked,
       enable_cache_ab: $("evalChkCacheAb").checked,
+      enable_thinking_ab: $("evalChkThinkAb").checked,
+      enable_niah: $("evalChkNiah").checked,
+      niah_lengths: $("evalNiahLengths").value,
+      enable_perf_ladder: $("evalChkPerfLadder").checked,
+      perf_lengths: $("evalPerfLengths").value,
+      enable_tool_json: $("evalChkToolJson").checked,
+      enable_multiturn: $("evalChkMultiturn").checked,
+      enable_vision_robust: $("evalChkVisionRobust").checked,
+      golden_set_id: $("evalGoldenSelect").value || "",
+      eval_enable_thinking: $("evalChkEnableThinking").checked,
+      eval_temperature: Number($("evalTemp").value) || 0,
+      eval_top_p: Number($("evalTopP").value) || 1.0,
+      eval_presence_penalty: Number($("evalPenalty").value) || 0,
       text_datasets: textDatasets,
       vlm_datasets: vlmDatasets,
       limit: Number($("evalLimit").value) || 3,
@@ -630,6 +946,31 @@
       await navigator.clipboard.writeText(md);
       notify("已复制 Markdown 评估报告", "ok");
     };
+    $("toggleGoldenEditorBtn").onclick = async () => {
+      const box = $("evalGoldenEditorBox");
+      const opening = box.style.display === "none";
+      box.style.display = opening ? "flex" : "none";
+      if (opening) await loadSelectedGoldenIntoEditor();
+    };
+    $("evalGoldenSelect").onchange = () => {
+      if ($("evalGoldenEditorBox").style.display !== "none") loadSelectedGoldenIntoEditor();
+    };
+    $("saveGoldenBtn").onclick = saveGoldenSet;
+    $("deleteGoldenBtn").onclick = deleteGoldenSet;
+    $("importGoldenFileBtn").onclick = () => $("goldenFileInput").click();
+    $("goldenFileInput").onchange = async (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (!f) return;
+      const text = await f.text();
+      $("goldenCasesInput").value = text;
+      if (!$("goldenSetId").value.trim()) {
+        $("goldenSetId").value = f.name.replace(/\.[^.]+$/, "");
+      }
+      if (!$("goldenSetName").value.trim()) {
+        $("goldenSetName").value = f.name;
+      }
+      e.target.value = "";
+    };
   }
 
   window.OmniEval = {
@@ -669,5 +1010,6 @@
       if (evalState.compareIds.size < 2) $("evalCompareBox").style.display = "none";
     },
     showBadCases,
+    showNativeBadCases,
   };
 })();

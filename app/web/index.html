@@ -314,23 +314,69 @@
             <div class="card-sub" id="evalPresetDesc" style="margin-top:6px;"></div>
 
             <details class="eval-advanced">
-              <summary>自定义评估项与参数（PPL 窗数 / 长上下文 / 机制 A/B / 纯文本与 VLM 数据集）</summary>
+              <summary>自定义评估项与参数（PPL / 长上下文 NIAH / 性能阶梯 / 机制 A/B / 专项套件 / 推理策略 / 数据集）</summary>
               <div class="eval-adv-grid">
                 <label class="eval-chk"><input type="checkbox" id="evalChkPpl" checked /> 短窗 WikiText-2 PPL</label>
                 <label class="eval-num">PPL 窗口数 <input type="number" id="evalPplWindows" value="4" min="1" max="64" /></label>
                 <label class="eval-chk"><input type="checkbox" id="evalChkLongPpl" checked /> 长上下文分桶 PPL</label>
-                <label class="eval-num">长上下文长度 <input type="number" id="evalLongCtx" value="2048" min="512" max="8192" step="512" /></label>
+                <label class="eval-num">长上下文长度 <input type="number" id="evalLongCtx" value="2048" min="512" max="65536" step="512" /></label>
                 <label class="eval-chk"><input type="checkbox" id="evalChkSpecAb" checked /> 投机解码无损 A/B</label>
                 <label class="eval-chk"><input type="checkbox" id="evalChkCacheAb" checked /> 多轮 Prefix Cache A/B</label>
+                <label class="eval-chk"><input type="checkbox" id="evalChkThinkAb" checked /> 思考模式 ON/OFF A/B</label>
                 <label class="eval-num" title="自动按数据集子集数折算，避免多子集基准样本量爆炸">每数据集目标样本数 <input type="number" id="evalLimit" value="6" min="1" max="500" /></label>
                 <label class="eval-num">Max Tokens <input type="number" id="evalMaxTokens" value="3072" min="256" max="8192" step="256" /></label>
               </div>
+
               <div class="eval-ds-section">
-                <div class="eval-ds-title">纯文本 LLM 基准（EvalScope）</div>
+                <div class="eval-ds-title">长上下文检索、性能阶梯与工程专项套件</div>
+                <div class="eval-adv-grid">
+                  <label class="eval-chk"><input type="checkbox" id="evalChkNiah" checked /> 长上下文大海捞针 (NIAH)</label>
+                  <label class="eval-num">NIAH 长度 <input type="text" id="evalNiahLengths" value="4096,8192" style="width:140px;" title="逗号分隔的 token 长度梯度，自动限制在当前模型最大上下文内" /></label>
+                  <label class="eval-chk"><input type="checkbox" id="evalChkPerfLadder" checked /> 性能阶梯压测 (TTFT/TPOT)</label>
+                  <label class="eval-num">压测长度 <input type="text" id="evalPerfLengths" value="512,2048,8192" style="width:140px;" title="逗号分隔的输入长度梯度" /></label>
+                  <label class="eval-chk"><input type="checkbox" id="evalChkToolJson" checked /> 工具调用 / JSON Schema</label>
+                  <label class="eval-chk"><input type="checkbox" id="evalChkMultiturn" checked /> 多轮记忆与约束保持</label>
+                  <label class="eval-chk"><input type="checkbox" id="evalChkVisionRobust" checked /> 视觉边界鲁棒性</label>
+                </div>
+              </div>
+
+              <div class="eval-ds-section">
+                <div class="eval-ds-title">评测推理策略（支持 Thinking ON/OFF 与采样对比）</div>
+                <div class="eval-adv-grid">
+                  <label class="eval-chk"><input type="checkbox" id="evalChkEnableThinking" checked /> 启用深度思考 (enable_thinking)</label>
+                  <label class="eval-num">Temperature <input type="number" id="evalTemp" value="0" min="0" max="1.5" step="0.05" style="width:74px;" /></label>
+                  <label class="eval-num">Top-P <input type="number" id="evalTopP" value="1.0" min="0.1" max="1.0" step="0.05" style="width:74px;" /></label>
+                  <label class="eval-num">Presence Penalty <input type="number" id="evalPenalty" value="0" min="0" max="2.0" step="0.1" style="width:74px;" /></label>
+                </div>
+              </div>
+
+              <div class="eval-ds-section">
+                <div class="eval-ds-title">自定义业务回归集 (Golden Set · JSONL/JSON)</div>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                  <select id="evalGoldenSelect" class="model-select" style="min-width:240px;">
+                    <option value="">不运行自定义回归集</option>
+                  </select>
+                  <button type="button" id="toggleGoldenEditorBtn">✎ 管理 / 导入题库</button>
+                </div>
+                <div id="evalGoldenEditorBox" class="eval-golden-editor" style="display:none;">
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                    <input type="text" id="goldenSetId" placeholder="题库 ID (如 my_regression)" style="width:170px;" />
+                    <input type="text" id="goldenSetName" placeholder="显示名称" style="flex:1;min-width:180px;" />
+                    <input type="file" id="goldenFileInput" accept=".json,.jsonl,.txt" style="display:none;" />
+                    <button type="button" id="importGoldenFileBtn">📂 导入 JSONL</button>
+                    <button type="button" class="primary" id="saveGoldenBtn">💾 保存题库</button>
+                    <button type="button" class="ghost" id="deleteGoldenBtn">🗑 删除</button>
+                  </div>
+                  <textarea id="goldenCasesInput" rows="5" placeholder='每行一条 JSON，例如：{"id":"case1","prompt":"写一个 SVG 自行车","expected_contains":["<svg","<circle"]}'></textarea>
+                </div>
+              </div>
+
+              <div class="eval-ds-section">
+                <div class="eval-ds-title">纯文本 LLM 基准（EvalScope · 含代码生成）</div>
                 <div class="eval-ds-chips" id="evalTextDatasets"></div>
               </div>
               <div class="eval-ds-section">
-                <div class="eval-ds-title">单图多模态 VLM 基准（EvalScope）</div>
+                <div class="eval-ds-title">单图多模态 VLM 基准（EvalScope · 含文档/图表/中文）</div>
                 <div class="eval-ds-chips" id="evalVlmDatasets"></div>
               </div>
             </details>
@@ -361,15 +407,17 @@
             <div class="card eval-summary-card" id="evalSummaryCard" style="display:none;"></div>
             <div class="card-grid" id="evalKpiCards"></div>
             <div class="eval-detail-grid" id="evalDetailGrid"></div>
+            <div class="eval-detail-grid" id="evalLongPerfGrid" style="display:none;"></div>
             <div class="card" id="evalMechCard" style="display:none;"></div>
+            <div class="card" id="evalNativeSuitesCard" style="display:none;"></div>
             <div class="card" id="evalBenchCard" style="display:none;">
-              <div class="card-label">任务能力评测明细（点击样本可抽查 Bad Cases）</div>
+              <div class="card-label">任务能力评测明细（含 95% Wilson 置信区间与 P50/P95 延迟，点击抽查 Bad Cases）</div>
               <div style="overflow-x:auto;">
                 <table class="data-table">
                   <thead>
                     <tr>
-                      <th>类别</th><th>数据集</th><th>得分</th><th>样本数</th>
-                      <th>思考截断率</th><th>复读循环率</th><th>平均输出 tok</th><th>吞吐 (tok/s)</th><th>抽查</th>
+                      <th>类别</th><th>数据集</th><th>得分 (±95% CI)</th><th>样本数</th>
+                      <th>思考截断率</th><th>复读循环率</th><th>平均输出 tok</th><th>吞吐 (tok/s)</th><th>P50/P95 延迟</th><th>抽查</th>
                     </tr>
                   </thead>
                   <tbody id="evalBenchBody"></tbody>
