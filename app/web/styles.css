@@ -201,6 +201,7 @@ select.tier-select:hover:not(:disabled) { border-color: var(--accent); }
   text-align: left; padding: 10px 12px; border-radius: 10px;
   background: var(--panel); border: 1px solid var(--border); font-size: 12.5px; color: var(--text);
 }
+.starter-card.full-span { grid-column: 1 / -1; text-align: center; }
 .starter-card:hover { border-color: var(--accent); background: var(--panel-2); }
 
 .msg { max-width: 880px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; gap: 6px; }
@@ -461,7 +462,29 @@ body.is-resizing-panel #artifactFrame { pointer-events: none !important; }
   margin: 14px 0;
 }
 #evalKpiCards { margin: 14px 0; }
-#evalMechCard, #evalBenchCard, #evalBadCasesCard { margin-bottom: 14px; }
+#evalMechCard, #evalNativeSuitesCard, #evalBenchCard, #evalBadCasesCard { margin-bottom: 14px; }
+.eval-num input[type="text"] {
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 3px 7px; font-size: 12px;
+}
+.eval-golden-editor {
+  margin-top: 8px; padding: 10px 12px; border-radius: 8px;
+  background: var(--panel-2); border: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.eval-golden-editor input[type="text"],
+.eval-golden-editor textarea {
+  background: var(--panel); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 9px; font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.niah-cell {
+  text-align: center; font-weight: 600; border-radius: 6px; padding: 5px 8px;
+  font-size: 12px;
+}
+.niah-cell.pass { background: rgba(63,185,80,0.18); color: var(--success); }
+.niah-cell.miss { background: rgba(229,83,83,0.18); color: var(--danger); }
+.ci-sub { font-size: 11px; color: var(--muted); font-weight: 400; margin-left: 3px; }
 
 @media (max-width: 900px) {
   aside.sidebar { position: fixed; left: 58px; top: 0; bottom: 0; z-index: 50; box-shadow: var(--shadow); }

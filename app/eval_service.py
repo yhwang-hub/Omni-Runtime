@@ -28,6 +28,12 @@ import time
 import uuid
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
+_APP_DIR = str(Path(__file__).resolve().parent)
+if _APP_DIR not in sys.path:
+    sys.path.insert(0, _APP_DIR)
+
+import eval_suites
+
 
 DEFAULT_VENV_DIR = Path(os.environ.get("OMNI_EVAL_VENV", str(Path.home() / ".cache" / "omni-runtime" / "eval-venv")))
 DEFAULT_WIKITEXT_PATH = Path.home() / ".cache" / "omni-runtime" / "eval_data" / "wikitext2_test.txt"
@@ -39,6 +45,7 @@ TEXT_BENCHMARKS: List[Dict[str, str]] = [
     {"id": "mmlu_pro", "name": "MMLU-Pro", "category": "综合知识"},
     {"id": "ceval", "name": "C-Eval", "category": "中文知识"},
     {"id": "ifeval", "name": "IFEval", "category": "指令遵循"},
+    {"id": "humaneval", "name": "HumanEval", "category": "代码生成"},
 ]
 
 VLM_BENCHMARKS: List[Dict[str, str]] = [
@@ -48,6 +55,9 @@ VLM_BENCHMARKS: List[Dict[str, str]] = [
     {"id": "real_world_qa", "name": "RealWorldQA", "category": "真实场景"},
     {"id": "math_vista", "name": "MathVista", "category": "视觉数学"},
     {"id": "hallusion_bench", "name": "HallusionBench", "category": "视觉幻觉"},
+    {"id": "docvqa", "name": "DocVQA", "category": "文档理解"},
+    {"id": "chartqa", "name": "ChartQA", "category": "图表数据"},
+    {"id": "cmmmu", "name": "CMMMU", "category": "中文多模态"},
 ]
 
 # EvalScope applies `limit` per subset; we normalize target total samples per dataset using these subset counts.
@@ -57,12 +67,16 @@ DATASET_SUBSET_COUNTS: Dict[str, int] = {
     "mmlu_pro": 14,
     "ceval": 52,
     "ifeval": 1,
+    "humaneval": 1,
     "mm_star": 6,
     "ocr_bench": 10,
     "ai2d": 1,
     "real_world_qa": 1,
     "math_vista": 1,
     "hallusion_bench": 1,
+    "docvqa": 1,
+    "chartqa": 2,
+    "cmmmu": 30,
 }
 
 DATASET_EXTRA_MODULES: Dict[str, Tuple[str, List[str]]] = {
@@ -80,22 +94,65 @@ def compute_per_subset_limit(dataset: str, target_total_limit: int) -> int:
 EVAL_PRESETS: Dict[str, Dict[str, Any]] = {
     "ppl_only": {
         "name": "底层数值体检 (PPL / 长上下文 / KLD)",
-        "description": "秒级运行 WikiText-2 短窗 PPL、长上下文位置分桶 PPL，以及可选参考模型 KLD 量化对比。",
+        "description": "秒级运行 WikiText-2 短窗 PPL、长上下文位置分桶 PPL、可选 KLD 量化对比与机制 A/B。",
         "enable_ppl": True,
         "ppl_windows": 8,
         "enable_long_ppl": True,
-        "long_context_size": 2048,
-        "long_bucket_size": 512,
+        "long_context_size": 4096,
+        "long_bucket_size": 1024,
         "enable_spec_ab": True,
         "enable_cache_ab": True,
+        "enable_thinking_ab": False,
+        "enable_niah": False,
+        "niah_lengths": [4096, 8192, 16384],
+        "niah_depths": [10, 50, 90],
+        "enable_perf_ladder": False,
+        "perf_lengths": [512, 2048, 8192, 16384],
+        "enable_tool_json": False,
+        "enable_multiturn": False,
+        "enable_vision_robust": False,
+        "golden_set_id": "",
         "text_datasets": [],
         "vlm_datasets": [],
         "limit": 5,
         "max_tokens": 2048,
+        "eval_enable_thinking": True,
+        "eval_temperature": 0.0,
+        "eval_top_p": 1.0,
+        "eval_presence_penalty": 0.0,
+    },
+    "long_perf": {
+        "name": "长上下文与引擎专项 (NIAH / 性能阶梯 / Agent)",
+        "description": "专注验证 QSA 长上下文大海捞针热力图 (4K~32K)、TTFT/TPOT 性能阶梯、思考 A/B、工具调用/JSON、多轮记忆与视觉鲁棒性。",
+        "enable_ppl": False,
+        "ppl_windows": 8,
+        "enable_long_ppl": True,
+        "long_context_size": 8192,
+        "long_bucket_size": 2048,
+        "enable_spec_ab": True,
+        "enable_cache_ab": True,
+        "enable_thinking_ab": True,
+        "enable_niah": True,
+        "niah_lengths": [4096, 8192, 16384, 32768],
+        "niah_depths": [10, 50, 90],
+        "enable_perf_ladder": True,
+        "perf_lengths": [512, 2048, 8192, 16384],
+        "enable_tool_json": True,
+        "enable_multiturn": True,
+        "enable_vision_robust": True,
+        "golden_set_id": "default_smoke",
+        "text_datasets": [],
+        "vlm_datasets": [],
+        "limit": 5,
+        "max_tokens": 2048,
+        "eval_enable_thinking": True,
+        "eval_temperature": 0.0,
+        "eval_top_p": 1.0,
+        "eval_presence_penalty": 0.0,
     },
     "quick": {
-        "name": "快速全维体检 (~3-5 分钟)",
-        "description": "覆盖 PPL + 长上下文分桶 + 投机/缓存无损 A/B + 核心纯文本与单图 VLM 小样本冒烟。",
+        "name": "快速全维体检 (~4-6 分钟)",
+        "description": "覆盖 PPL + 长上下文 + 机制/思考 A/B + 8K 大海捞针 + 性能阶梯 + 工具/JSON + 代码与核心纯文本/VLM 冒烟。",
         "enable_ppl": True,
         "ppl_windows": 4,
         "enable_long_ppl": True,
@@ -103,14 +160,28 @@ EVAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "long_bucket_size": 512,
         "enable_spec_ab": True,
         "enable_cache_ab": True,
-        "text_datasets": ["gsm8k", "ifeval"],
+        "enable_thinking_ab": True,
+        "enable_niah": True,
+        "niah_lengths": [4096, 8192],
+        "niah_depths": [10, 50, 90],
+        "enable_perf_ladder": True,
+        "perf_lengths": [512, 2048, 8192],
+        "enable_tool_json": True,
+        "enable_multiturn": True,
+        "enable_vision_robust": True,
+        "golden_set_id": "",
+        "text_datasets": ["gsm8k", "ifeval", "humaneval"],
         "vlm_datasets": ["mm_star", "ocr_bench"],
         "limit": 3,
         "max_tokens": 3072,
+        "eval_enable_thinking": True,
+        "eval_temperature": 0.0,
+        "eval_top_p": 1.0,
+        "eval_presence_penalty": 0.0,
     },
     "standard": {
         "name": "标准全面评估 (全维度基线)",
-        "description": "16 窗 PPL + 4K 长上下文分桶 + 投机/缓存 A/B + 全量纯文本 & 单图 VLM 基准（含幻觉）。",
+        "description": "16 窗 PPL + 4K 分桶 + 32K 大海捞针 + 性能阶梯 + 全套 A/B + 工具/多轮/视觉鲁棒 + 全量文本(含代码)与 VLM(含中文/文档)基准。",
         "enable_ppl": True,
         "ppl_windows": 16,
         "enable_long_ppl": True,
@@ -118,10 +189,34 @@ EVAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "long_bucket_size": 1024,
         "enable_spec_ab": True,
         "enable_cache_ab": True,
-        "text_datasets": ["gsm8k", "math_500", "mmlu_pro", "ceval", "ifeval"],
-        "vlm_datasets": ["mm_star", "ocr_bench", "ai2d", "real_world_qa", "math_vista", "hallusion_bench"],
+        "enable_thinking_ab": True,
+        "enable_niah": True,
+        "niah_lengths": [4096, 8192, 16384, 32768],
+        "niah_depths": [10, 50, 90],
+        "enable_perf_ladder": True,
+        "perf_lengths": [512, 2048, 8192, 16384],
+        "enable_tool_json": True,
+        "enable_multiturn": True,
+        "enable_vision_robust": True,
+        "golden_set_id": "",
+        "text_datasets": ["gsm8k", "math_500", "mmlu_pro", "ceval", "ifeval", "humaneval"],
+        "vlm_datasets": [
+            "mm_star",
+            "ocr_bench",
+            "ai2d",
+            "real_world_qa",
+            "math_vista",
+            "hallusion_bench",
+            "docvqa",
+            "chartqa",
+            "cmmmu",
+        ],
         "limit": 30,
         "max_tokens": 4096,
+        "eval_enable_thinking": True,
+        "eval_temperature": 0.0,
+        "eval_top_p": 1.0,
+        "eval_presence_penalty": 0.0,
     },
 }
 
@@ -315,6 +410,31 @@ def compute_overall(results: Dict[str, Any]) -> Dict[str, Any]:
         overall["spec_speedup"] = mech["speculative"]["speedup"]
     if mech.get("prefix_cache"):
         overall["cache_exact_rate"] = mech["prefix_cache"]["exact_match_rate"]
+    if mech.get("thinking"):
+        overall["thinking_speedup"] = mech["thinking"]["latency_speedup"]
+    niah = results.get("niah")
+    if isinstance(niah, dict) and niah.get("total_cells"):
+        overall["niah_recall"] = niah.get("recall")
+    perf = results.get("perf_ladder")
+    if isinstance(perf, dict) and perf.get("points"):
+        overall["short_ttft_ms"] = perf.get("short_ttft_ms")
+        overall["long_ttft_ms"] = perf.get("long_ttft_ms")
+        overall["peak_gpu_memory_gb"] = perf.get("peak_gpu_memory_gb")
+        overall["ladder_min_decode_tps"] = perf.get("min_decode_tps")
+    native_suites: List[Dict[str, Any]] = results.get("native_suites") or []
+    ok_native = [s for s in native_suites if s.get("status", "ok") != "failed" and isinstance(s.get("score"), (int, float))]
+    if ok_native:
+        overall["native_avg_score"] = sum(float(s["score"]) for s in ok_native) / len(ok_native)
+    for s in ok_native:
+        sname = s.get("name")
+        if sname == "tool_json":
+            overall["tool_json_score"] = s.get("score")
+        elif sname == "multiturn":
+            overall["multiturn_score"] = s.get("score")
+        elif sname == "vision_robust":
+            overall["vision_robust_score"] = s.get("score")
+        elif sname == "golden_set":
+            overall["golden_set_score"] = s.get("score")
     return overall
 
 
@@ -407,8 +527,8 @@ def build_evaluation_summary(run: Dict[str, Any]) -> Dict[str, Any]:
             warnings.append(detail)
         dimensions.append({"name": "长上下文稳定性", "level": lvl, "detail": detail})
 
-    # 3. Engine mechanism A/B (Speculative + Prefix Cache)
-    if mech.get("speculative") or mech.get("prefix_cache"):
+    # 3. Engine mechanism A/B (Speculative + Prefix Cache + Thinking)
+    if mech.get("speculative") or mech.get("prefix_cache") or mech.get("thinking"):
         parts: List[str] = []
         lvl = "ok"
         sp = mech.get("speculative")
@@ -446,7 +566,74 @@ def build_evaluation_summary(run: Dict[str, Any]) -> Dict[str, Any]:
                 minor_issues += 1
                 parts.append(f"多轮 Prefix Cache 命中 {cached_toks} tok，但回复一致性偏低（WordF1={f1:.4f}）")
                 warnings.append(f"多轮 Prefix Cache A/B 一致性偏低（WordF1={f1:.4f}），建议检查多轮状态恢复。")
+        if mech.get("thinking"):
+            th = mech["thinking"]
+            parts.append(
+                f"思考模式 A/B：ON 准确率 {th['think_accuracy'] * 100:.0f}%({th['avg_think_tokens']:.0f} tok) vs "
+                f"OFF {th['fast_accuracy'] * 100:.0f}%({th['avg_fast_tokens']:.0f} tok，直出提速 {th['latency_speedup']:.2f}x)"
+            )
+            if th["latency_speedup"] >= 1.5 and th["fast_accuracy"] >= th["think_accuracy"]:
+                highlights.append(f"直出模式 (enable_thinking=False) 在保持准确率的同时提速 {th['latency_speedup']:.2f}x")
         dimensions.append({"name": "引擎机制无损回归", "level": lvl, "detail": "；".join(parts) + "。"})
+
+    # 3.5 Long-context NIAH retrieval heatmap
+    niah = res.get("niah")
+    if isinstance(niah, dict) and niah.get("total_cells"):
+        rec = float(niah.get("recall", 0.0))
+        max_len = max(niah.get("lengths") or [0])
+        if rec >= 0.90:
+            nlvl = "ok"
+            ndetail = f"长上下文大海捞针召回率 {rec * 100:.1f}%（{niah['passed_cells']}/{niah['total_cells']}，最高 {max_len} tok），QSA 稀疏检索稳定。"
+            highlights.append(f"大海捞针 (最高 {max_len} tok) 召回率 {rec * 100:.1f}%")
+        elif rec >= 0.70:
+            nlvl = "warn"
+            minor_issues += 1
+            ndetail = f"长上下文大海捞针召回率 {rec * 100:.1f}%（{niah['passed_cells']}/{niah['total_cells']}，最高 {max_len} tok），部分深位/超长格点漏检，建议查看热力图。"
+            warnings.append(ndetail)
+        else:
+            nlvl = "err"
+            severe_issues += 1
+            ndetail = f"长上下文大海捞针召回率偏低（{rec * 100:.1f}%，最高 {max_len} tok），请检查 QSA 稀疏选块或 RoPE 位置编码。"
+            warnings.append(ndetail)
+        dimensions.append({"name": "长上下文大海捞针 (NIAH)", "level": nlvl, "detail": ndetail})
+
+    # 3.6 Context-length performance ladder
+    perf = res.get("perf_ladder")
+    if isinstance(perf, dict) and perf.get("points"):
+        pts = perf["points"]
+        p0, p_last = pts[0], pts[-1]
+        pdetail = (
+            f"覆盖 {p0['prompt_tokens']}→{p_last['prompt_tokens']} tok：TTFT {p0['ttft_ms']:.0f}ms→{p_last['ttft_ms']:.0f}ms，"
+            f"最高 Prefill {perf.get('max_prefill_tps', 0.0):.0f} tok/s，Decode {p0['decode_tps']:.1f}→{p_last['decode_tps']:.1f} tok/s"
+            f"（峰值显存 {perf.get('peak_gpu_memory_gb', 0.0):.2f} GiB）。"
+        )
+        plvl = "ok" if p_last["decode_tps"] >= p0["decode_tps"] * 0.55 else "warn"
+        if plvl == "warn":
+            minor_issues += 1
+            warnings.append(f"长上下文 Decode 吞吐随长度衰减明显（{p0['decode_tps']:.1f} → {p_last['decode_tps']:.1f} tok/s），建议关注 KV/QSA 带宽占用。")
+        else:
+            highlights.append(f"性能阶梯稳健：最高 Prefill {perf.get('max_prefill_tps', 0.0):.0f} tok/s，峰值显存 {perf.get('peak_gpu_memory_gb', 0.0):.2f} GiB")
+        dimensions.append({"name": "性能阶梯与资源画像", "level": plvl, "detail": pdetail})
+
+    # 3.7 Native engineering capability suites (Tool/JSON, Multi-Turn, Vision Robustness, Golden Set)
+    native_suites: List[Dict[str, Any]] = res.get("native_suites") or []
+    if native_suites:
+        ok_native = [s for s in native_suites if s.get("status", "ok") != "failed" and isinstance(s.get("score"), (int, float))]
+        if ok_native:
+            avg_nat = sum(float(s["score"]) for s in ok_native) / len(ok_native)
+            segs = [f"{s.get('title', s.get('name'))} {s['score'] * 100:.1f}%" for s in ok_native]
+            if avg_nat >= 0.85:
+                slvl = "ok"
+                highlights.append(f"工程专项套件均分 {avg_nat * 100:.1f}%（{' · '.join(segs)}）")
+            elif avg_nat >= 0.65:
+                slvl = "warn"
+                minor_issues += 1
+                warnings.append(f"部分工程专项套件存在失分（{'；'.join(segs)}），建议查看对应 Bad Cases。")
+            else:
+                slvl = "err"
+                severe_issues += 1
+                warnings.append(f"工程专项套件得分偏低（均分 {avg_nat * 100:.1f}%：{'；'.join(segs)}）。")
+            dimensions.append({"name": "工具/多轮/视觉鲁棒专项", "level": slvl, "detail": "；".join(segs) + "。"})
 
     # 4. Task benchmarks (Text & VLM)
     if benchmarks:
@@ -588,6 +775,8 @@ def render_markdown_report(run: Dict[str, Any]) -> str:
         f"- **开始时间**: {run.get('started_at_str', '-')}",
         f"- **总耗时**: {run.get('duration_sec', 0.0):.1f} s",
         f"- **预设模式**: `{cfg.get('preset', 'custom')}`",
+        f"- **上下文档位**: `{cfg.get('context_tier', '-')}` (`max_context_tokens={cfg.get('max_context_tokens', '-')}`)",
+        f"- **评测推理策略**: `enable_thinking={cfg.get('eval_enable_thinking', True)}` · `temp={cfg.get('eval_temperature', 0.0)}` · `top_p={cfg.get('eval_top_p', 1.0)}` · `presence_penalty={cfg.get('eval_presence_penalty', 0.0)}`",
     ]
     if cfg.get("ref_model"):
         lines.append(f"- **参考量化模型 (KLD)**: `{cfg['ref_model']}`")
@@ -624,6 +813,18 @@ def render_markdown_report(run: Dict[str, Any]) -> str:
             lines.append(f"| 思考截断率 | {overall['truncation_rate'] * 100:.2f}% |")
         if overall.get("repetition_loop_rate") is not None:
             lines.append(f"| 复读循环率 | {overall['repetition_loop_rate'] * 100:.2f}% |")
+        if overall.get("niah_recall") is not None:
+            lines.append(f"| 大海捞针 (NIAH) 召回率 | {overall['niah_recall'] * 100:.2f}% |")
+        if overall.get("tool_json_score") is not None:
+            lines.append(f"| 工具调用 / JSON Schema | {overall['tool_json_score'] * 100:.2f}% |")
+        if overall.get("multiturn_score") is not None:
+            lines.append(f"| 多轮记忆与约束保持 | {overall['multiturn_score'] * 100:.2f}% |")
+        if overall.get("vision_robust_score") is not None:
+            lines.append(f"| 视觉边界鲁棒性 | {overall['vision_robust_score'] * 100:.2f}% |")
+        if overall.get("golden_set_score") is not None:
+            lines.append(f"| 自定义回归集 (Golden Set) | {overall['golden_set_score'] * 100:.2f}% |")
+        if overall.get("peak_gpu_memory_gb") is not None:
+            lines.append(f"| 阶梯压测峰值显存 | {overall['peak_gpu_memory_gb']:.2f} GiB |")
         lines.append("")
 
     ppl = res.get("ppl")
@@ -667,6 +868,67 @@ def render_markdown_report(run: Dict[str, Any]) -> str:
             lines.append(
                 f"- **多轮 Prefix Cache A/B**: 精确一致率 `{pc['exact_match_rate'] * 100:.1f}%` · 平均 WordF1 `{pc['avg_word_f1']:.4f}` · 命中缓存 Token `{pc['cached_prefix_tokens']}`"
             )
+        if mech.get("thinking"):
+            th = mech["thinking"]
+            lines.append(
+                f"- **思考模式 ON/OFF A/B**: ON 准确率 `{th['think_accuracy'] * 100:.1f}%` (均 {th['avg_think_tokens']:.1f} tok) vs OFF `{th['fast_accuracy'] * 100:.1f}%` (均 {th['avg_fast_tokens']:.1f} tok，直出提速 `{th['latency_speedup']:.2f}x`)"
+            )
+        lines.append("")
+
+    niah = res.get("niah")
+    if isinstance(niah, dict) and niah.get("cells"):
+        depths = niah.get("depths") or []
+        header = "| 上下文长度 (tok) | " + " | ".join(f"深度 {d}%" for d in depths) + " | 长度召回率 |"
+        sep = "| --- | " + " | ".join("---:" for _ in depths) + " | ---: |"
+        lines += [
+            f"## 长上下文大海捞针 (NIAH) — 总召回 {niah.get('recall', 0.0) * 100:.1f}% ({niah.get('passed_cells', 0)}/{niah.get('total_cells', 0)})",
+            "",
+            header,
+            sep,
+        ]
+        cell_map = {(c["target_length"], c["depth_pct"]): c for c in niah["cells"]}
+        for length in niah.get("lengths") or []:
+            row = [f"{length}"]
+            for d in depths:
+                c = cell_map.get((length, d))
+                row.append("✅" if (c and c.get("passed")) else "❌")
+            row.append(f"{(niah.get('by_length') or {}).get(str(length), 0.0) * 100:.0f}%")
+            lines.append("| " + " | ".join(row) + " |")
+        lines.append("")
+
+    perf = res.get("perf_ladder")
+    if isinstance(perf, dict) and perf.get("points"):
+        lines += [
+            "## 性能阶梯压测 (TTFT / Prefill / Decode TPOT / 显存)",
+            "",
+            "| Prompt Token | TTFT (ms) | Prefill (tok/s) | Decode (tok/s) | TPOT (ms) | 投机 τ | 峰值显存 (GiB) |",
+            "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for p in perf["points"]:
+            lines.append(
+                f"| {p['prompt_tokens']} | {p['ttft_ms']:.1f} | {p['prefill_tps']:.1f} | {p['decode_tps']:.1f} | "
+                f"{p['tpot_ms']:.2f} | {p['avg_tau']:.2f} | {p['gpu_memory_gb']:.2f} |"
+            )
+        lines.append("")
+
+    native_suites = res.get("native_suites") or []
+    if native_suites:
+        lines += [
+            "## 工程专项能力套件（工具调用 / 多轮 / 视觉鲁棒 / 业务回归）",
+            "",
+            "| 套件 | 得分 (95% CI) | 通过/总数 | P50 延迟 (s) | P95 延迟 (s) |",
+            "| --- | ---: | ---: | ---: | ---: |",
+        ]
+        for s in native_suites:
+            if s.get("status") == "failed":
+                lines.append(f"| {s.get('title', s.get('name'))} | 失败 | 0/0 | - | - |")
+                continue
+            ci = s.get("ci95") or {}
+            hw = ci.get("half_width", 0.0) * 100.0
+            lines.append(
+                f"| {s.get('title', s.get('name'))} | {s['score'] * 100:.1f}% (±{hw:.1f}%) | "
+                f"{s.get('passed', 0)}/{s.get('n_samples', 0)} | {s.get('latency_p50_sec', 0.0):.2f} | {s.get('latency_p95_sec', 0.0):.2f} |"
+            )
         lines.append("")
 
     benchmarks = res.get("benchmarks") or []
@@ -674,20 +936,27 @@ def render_markdown_report(run: Dict[str, Any]) -> str:
         lines += [
             "## 任务能力评测明细 (EvalScope)",
             "",
-            "| 类别 | 数据集 | 得分 | 样本数 | 截断率 | 复读率 | 平均输出 tok | 吞吐 (tok/s) |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| 类别 | 数据集 | 得分 (95% CI) | 样本数 | 截断率 | 复读率 | 平均输出 tok | 吞吐 (tok/s) | P50/P95 延迟 (s) |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
         for b in benchmarks:
             if b.get("status") == "failed":
                 lines.append(
-                    f"| {b.get('group', '-')} | {b.get('dataset', '-')} | 失败 | 0 | - | - | - | - |"
+                    f"| {b.get('group', '-')} | {b.get('dataset', '-')} | 失败 | 0 | - | - | - | - | - |"
                 )
                 continue
-            sc = f"{b['score'] * 100:.2f}%" if isinstance(b.get("score"), (int, float)) else "N/A"
+            ci = b.get("ci95") or eval_suites.wilson_ci95(float(b.get("score") or 0.0), int(b.get("n_samples") or 0))
+            sc = (
+                f"{b['score'] * 100:.2f}% (±{ci['half_width'] * 100:.1f}%)"
+                if isinstance(b.get("score"), (int, float))
+                else "N/A"
+            )
+            p50 = b.get("latency_p50_sec") or b.get("avg_latency_sec", 0.0)
+            p95 = b.get("latency_p95_sec") or b.get("avg_latency_sec", 0.0)
             lines.append(
                 f"| {b.get('group', '-')} | {b.get('dataset', '-')} | {sc} | {b.get('n_samples', 0)} | "
                 f"{b.get('truncation_rate', 0.0) * 100:.1f}% | {b.get('repetition_loop_rate', 0.0) * 100:.1f}% | "
-                f"{b.get('avg_output_tokens', 0.0):.0f} | {b.get('avg_output_tps', 0.0):.1f} |"
+                f"{b.get('avg_output_tokens', 0.0):.0f} | {b.get('avg_output_tps', 0.0):.1f} | {p50:.1f}/{p95:.1f} |"
             )
         lines.append("")
 
@@ -709,6 +978,7 @@ class EvalManager:
         self._server_port = server_port
         self._store_dir = store_dir or DEFAULT_EVAL_STORE
         self._store_dir.mkdir(parents=True, exist_ok=True)
+        self._golden_store = eval_suites.GoldenSetStore()
         self._lock = threading.Lock()
         self._runs: Dict[str, Dict[str, Any]] = {}
         self._active_run_id: Optional[str] = None
@@ -736,15 +1006,31 @@ class EvalManager:
         tmp.write_text(json.dumps(run, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(target)
 
+    def list_golden_sets(self) -> List[Dict[str, Any]]:
+        return self._golden_store.list_sets()
+
+    def get_golden_set(self, set_id: str) -> Optional[Dict[str, Any]]:
+        return self._golden_store.get_set(set_id)
+
+    def save_golden_set(self, set_id: str, name: str, cases_raw: Any) -> Dict[str, Any]:
+        return self._golden_store.save_set(set_id, name, cases_raw)
+
+    def delete_golden_set(self, set_id: str) -> bool:
+        return self._golden_store.delete_set(set_id)
+
     def get_presets(self) -> Dict[str, Any]:
         if self._evalscope_ready_cache is None:
             self._evalscope_ready_cache = _has_evalscope()
+        model_info = getattr(self._daemon, "model_info", {}) or {}
         return {
             "models": self._daemon.available_models(),
             "active_model": self._daemon.model_alias,
+            "context_tier": model_info.get("context_tier", "low"),
+            "max_context_tokens": int(model_info.get("max_context_tokens", 100000)),
             "presets": EVAL_PRESETS,
             "text_benchmarks": TEXT_BENCHMARKS,
             "vlm_benchmarks": VLM_BENCHMARKS,
+            "golden_sets": self._golden_store.list_sets(),
             "env": {
                 "evalscope_ready": self._evalscope_ready_cache,
                 "venv_dir": str(DEFAULT_VENV_DIR),
@@ -836,20 +1122,95 @@ class EvalManager:
 
         preset_key = str(payload.get("preset") or "quick").strip()
         base_cfg = dict(EVAL_PRESETS.get(preset_key, EVAL_PRESETS["quick"]))
+        model_info = getattr(self._daemon, "model_info", {}) or {}
+
+        def _parse_int_list(raw_val: Any, fallback: List[int], lo: int, hi: int) -> List[int]:
+            if isinstance(raw_val, str):
+                parts = [p.strip() for p in re.split(r"[,，\s]+", raw_val) if p.strip()]
+                nums = [int(p) for p in parts if p.isdigit()]
+            elif isinstance(raw_val, list):
+                nums = [int(x) for x in raw_val if str(x).strip().isdigit()]
+            else:
+                nums = list(fallback)
+            cleaned = sorted({max(lo, min(hi, x)) for x in nums})
+            return cleaned or list(fallback)
+
+        golden_set_id = str(payload.get("golden_set_id", base_cfg.get("golden_set_id", "")) or "").strip()
+        if golden_set_id and self._golden_store.get_set(golden_set_id) is None:
+            raise ValueError(f"Unknown golden_set_id: {golden_set_id}")
+
+        long_ctx = max(
+            512, min(65536, int(payload.get("long_context_size", base_cfg["long_context_size"])))
+        )
         config = {
             "preset": preset_key,
             "ref_model": ref_model,
+            "context_tier": str(model_info.get("context_tier", "low")),
+            "max_context_tokens": int(model_info.get("max_context_tokens", 100000)),
             "enable_ppl": bool(payload.get("enable_ppl", base_cfg["enable_ppl"])),
             "ppl_windows": max(1, min(64, int(payload.get("ppl_windows", base_cfg["ppl_windows"])))),
             "enable_long_ppl": bool(payload.get("enable_long_ppl", base_cfg["enable_long_ppl"])),
-            "long_context_size": max(
-                512, min(8192, int(payload.get("long_context_size", base_cfg["long_context_size"])))
-            ),
+            "long_context_size": long_ctx,
             "long_bucket_size": max(
-                256, min(2048, int(payload.get("long_bucket_size", base_cfg["long_bucket_size"])))
+                256,
+                min(
+                    16384,
+                    int(payload.get("long_bucket_size", max(256, long_ctx // 4))),
+                ),
             ),
             "enable_spec_ab": bool(payload.get("enable_spec_ab", base_cfg["enable_spec_ab"])),
             "enable_cache_ab": bool(payload.get("enable_cache_ab", base_cfg["enable_cache_ab"])),
+            "enable_thinking_ab": bool(
+                payload.get("enable_thinking_ab", base_cfg.get("enable_thinking_ab", False))
+            ),
+            "enable_niah": bool(payload.get("enable_niah", base_cfg.get("enable_niah", False))),
+            "niah_lengths": _parse_int_list(
+                payload.get("niah_lengths"),
+                list(base_cfg.get("niah_lengths", [4096, 8192, 16384])),
+                1024,
+                1000000,
+            ),
+            "niah_depths": _parse_int_list(
+                payload.get("niah_depths"),
+                list(base_cfg.get("niah_depths", [10, 50, 90])),
+                0,
+                100,
+            ),
+            "enable_perf_ladder": bool(
+                payload.get("enable_perf_ladder", base_cfg.get("enable_perf_ladder", False))
+            ),
+            "perf_lengths": _parse_int_list(
+                payload.get("perf_lengths"),
+                list(base_cfg.get("perf_lengths", [512, 2048, 8192, 16384])),
+                256,
+                500000,
+            ),
+            "enable_tool_json": bool(
+                payload.get("enable_tool_json", base_cfg.get("enable_tool_json", False))
+            ),
+            "enable_multiturn": bool(
+                payload.get("enable_multiturn", base_cfg.get("enable_multiturn", False))
+            ),
+            "enable_vision_robust": bool(
+                payload.get("enable_vision_robust", base_cfg.get("enable_vision_robust", False))
+            ),
+            "golden_set_id": golden_set_id,
+            "eval_enable_thinking": bool(
+                payload.get("eval_enable_thinking", base_cfg.get("eval_enable_thinking", True))
+            ),
+            "eval_temperature": max(
+                0.0, min(1.5, float(payload.get("eval_temperature", base_cfg.get("eval_temperature", 0.0))))
+            ),
+            "eval_top_p": max(
+                0.05, min(1.0, float(payload.get("eval_top_p", base_cfg.get("eval_top_p", 1.0))))
+            ),
+            "eval_presence_penalty": max(
+                0.0,
+                min(
+                    2.0,
+                    float(payload.get("eval_presence_penalty", base_cfg.get("eval_presence_penalty", 0.0))),
+                ),
+            ),
             "text_datasets": list(
                 payload["text_datasets"]
                 if "text_datasets" in payload and payload["text_datasets"] is not None
@@ -887,7 +1248,10 @@ class EvalManager:
                 "results": {
                     "ppl": None,
                     "long_context_ppl": None,
+                    "niah": None,
+                    "perf_ladder": None,
                     "mechanism_ab": {},
+                    "native_suites": [],
                     "benchmarks": [],
                     "overall": {},
                 },
@@ -930,14 +1294,27 @@ class EvalManager:
         max_new_tokens: int,
         is_speculative: bool,
         enable_prefix_cache: bool,
+        enable_thinking: bool = True,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        presence_penalty: float = 0.0,
+        image_path: str = "",
+        thinking_budget_tokens: int = 0,
     ) -> Tuple[str, Dict[str, Any]]:
         req_id = f"evalgen-{uuid.uuid4().hex[:10]}"
         cmd = {
             "type": "generate",
             "id": req_id,
             "messages": messages,
-            "image_path": "",
+            "image_path": image_path,
             "max_new_tokens": max_new_tokens,
+            "thinking_budget_tokens": thinking_budget_tokens,
+            "temperature": float(temperature),
+            "top_p": float(top_p),
+            "top_k": 0,
+            "presence_penalty": float(presence_penalty),
+            "seed": 42 if (temperature > 0.0 or presence_penalty > 0.0) else 0,
+            "enable_thinking": bool(enable_thinking),
             "is_speculative_enabled": is_speculative,
             "enable_prefix_cache": enable_prefix_cache,
             "auto_clamp_max_new_tokens": True,
@@ -1017,8 +1394,15 @@ class EvalManager:
                 1  # model switch/check
                 + (2 if (cfg["enable_ppl"] and ref_model) else (1 if cfg["enable_ppl"] else 0))
                 + (1 if cfg["enable_long_ppl"] else 0)
+                + (1 if cfg.get("enable_niah") else 0)
+                + (1 if cfg.get("enable_perf_ladder") else 0)
                 + (1 if cfg["enable_spec_ab"] else 0)
                 + (1 if cfg["enable_cache_ab"] else 0)
+                + (1 if cfg.get("enable_thinking_ab") else 0)
+                + (1 if cfg.get("enable_tool_json") else 0)
+                + (1 if cfg.get("enable_multiturn") else 0)
+                + (1 if cfg.get("enable_vision_robust") else 0)
+                + (1 if cfg.get("golden_set_id") else 0)
                 + len(all_eval_datasets)
             )
             done_steps = 0
@@ -1069,6 +1453,10 @@ class EvalManager:
             else:
                 self._log(run_id, f"复用当前已加载常驻模型 {model_key}（零冷启动耗时）")
             model_info = self._daemon.model_info
+            with self._lock:
+                run["config"]["context_tier"] = str(model_info.get("context_tier", run["config"].get("context_tier", "low")))
+                run["config"]["max_context_tokens"] = int(model_info.get("max_context_tokens", run["config"].get("max_context_tokens", 100000)))
+                self._persist_run(run)
             done_steps += 1
 
             # 3. Short-window PPL (+ KLD if ref_logits_path).
@@ -1155,6 +1543,191 @@ class EvalManager:
                     self._persist_run(run)
                 done_steps += 1
 
+            # 6.2 Thinking ON/OFF A/B.
+            if cfg.get("enable_thinking_ab"):
+                _check_cancel()
+                self._set_progress(run_id, "思考模式 ON/OFF A/B", _pct(), "对比深度思考与直出模式的准确率、Token 成本与耗时...")
+                try:
+                    th_ab = eval_suites.run_thinking_ab(
+                        self._run_daemon_generate,
+                        lambda m: self._log(run_id, m),
+                        _check_cancel,
+                    )
+                    with self._lock:
+                        run["results"]["mechanism_ab"]["thinking"] = th_ab
+                        self._persist_run(run)
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    self._log(run_id, f"思考模式 A/B 执行失败，已跳过: {exc}")
+                done_steps += 1
+
+            # 6.3 Long-context Needle-in-a-Haystack (NIAH) heatmap.
+            max_ctx = int(model_info.get("max_context_tokens", 100000))
+            if cfg.get("enable_niah"):
+                _check_cancel()
+                self._set_progress(
+                    run_id,
+                    "长上下文大海捞针 (NIAH)",
+                    _pct(),
+                    f"评测长度 {cfg['niah_lengths']} × 深度 {cfg['niah_depths']}% 检索召回热力图...",
+                )
+                try:
+                    niah_res = eval_suites.run_niah_suite(
+                        self._run_daemon_generate,
+                        max_ctx,
+                        cfg["niah_lengths"],
+                        cfg["niah_depths"],
+                        lambda m: self._log(run_id, m),
+                        _check_cancel,
+                    )
+                    with self._lock:
+                        run["results"]["niah"] = niah_res
+                        self._persist_run(run)
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    self._log(run_id, f"长上下文大海捞针 (NIAH) 执行失败，已跳过: {exc}")
+                done_steps += 1
+
+            # 6.4 Context-length Performance Ladder (TTFT / Prefill / Decode TPOT / VRAM).
+            if cfg.get("enable_perf_ladder"):
+                _check_cancel()
+                self._set_progress(
+                    run_id,
+                    "性能阶梯压测 (TTFT/TPOT)",
+                    _pct(),
+                    f"评测长度阶梯 {cfg['perf_lengths']} 下的首字延迟、解码吞吐与显存占用...",
+                )
+                try:
+                    perf_res = eval_suites.run_perf_ladder(
+                        self._run_daemon_generate,
+                        max_ctx,
+                        cfg["perf_lengths"],
+                        64,
+                        lambda m: self._log(run_id, m),
+                        _check_cancel,
+                    )
+                    with self._lock:
+                        run["results"]["perf_ladder"] = perf_res
+                        self._persist_run(run)
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    self._log(run_id, f"性能阶梯压测执行失败，已跳过: {exc}")
+                done_steps += 1
+
+            def _record_native_suite(suite_name: str, title: str, fn: Callable[[], Dict[str, Any]]) -> None:
+                try:
+                    sres = fn()
+                    sres["status"] = "ok"
+                    with self._lock:
+                        run["results"].setdefault("native_suites", []).append(sres)
+                        self._persist_run(run)
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    with self._lock:
+                        run["results"].setdefault("native_suites", []).append(
+                            {
+                                "name": suite_name,
+                                "title": title,
+                                "status": "failed",
+                                "error": str(exc),
+                                "score": None,
+                                "n_samples": 0,
+                                "passed": 0,
+                                "bad_cases": [],
+                            }
+                        )
+                        self._persist_run(run)
+                    self._log(run_id, f"专项套件 {title} 执行失败，已隔离: {exc}")
+
+            # 6.5 Tool Calling & JSON Schema Compliance.
+            if cfg.get("enable_tool_json"):
+                _check_cancel()
+                self._set_progress(run_id, "工具调用与 JSON Schema", _pct(), "校验严格 JSON 合法率、Schema 类型与函数参数抽取...")
+                _record_native_suite(
+                    "tool_json",
+                    "工具调用与 JSON Schema",
+                    lambda: eval_suites.run_tool_json_suite(
+                        self._run_daemon_generate,
+                        cfg["eval_enable_thinking"],
+                        cfg["eval_temperature"],
+                        cfg["eval_top_p"],
+                        cfg["eval_presence_penalty"],
+                        lambda m: self._log(run_id, m),
+                        _check_cancel,
+                    ),
+                )
+                done_steps += 1
+
+            # 6.6 Multi-Turn Memory & Instruction Retention.
+            if cfg.get("enable_multiturn"):
+                _check_cancel()
+                self._set_progress(run_id, "多轮记忆与指令保持", _pct(), "运行多轮状态修正、跨轮指代与格式约束保持测试...")
+                _record_native_suite(
+                    "multiturn",
+                    "多轮记忆与指令保持",
+                    lambda: eval_suites.run_multiturn_suite(
+                        self._run_daemon_generate,
+                        cfg["eval_enable_thinking"],
+                        cfg["eval_temperature"],
+                        cfg["eval_top_p"],
+                        cfg["eval_presence_penalty"],
+                        lambda m: self._log(run_id, m),
+                        _check_cancel,
+                    ),
+                )
+                done_steps += 1
+
+            # 6.7 Visual Boundary Robustness.
+            if cfg.get("enable_vision_robust"):
+                _check_cancel()
+                if model_info.get("supports_images", True):
+                    self._set_progress(run_id, "视觉边界鲁棒性", _pct(), "测试超大分辨率 Bicubic、极端长宽比、WebP/RGBA 与 ViT 缓存...")
+                    _record_native_suite(
+                        "vision_robust",
+                        "视觉边界鲁棒性",
+                        lambda: eval_suites.run_vision_robust_suite(
+                            self._run_daemon_generate,
+                            tmp_dir,
+                            lambda m: self._log(run_id, m),
+                            _check_cancel,
+                        ),
+                    )
+                else:
+                    self._log(run_id, f"模型 {model_key} 不支持图像输入，跳过视觉边界鲁棒性测试。")
+                done_steps += 1
+
+            # 6.8 Custom Golden Set regression.
+            if cfg.get("golden_set_id"):
+                _check_cancel()
+                gset = self._golden_store.get_set(cfg["golden_set_id"])
+                if gset is not None:
+                    self._set_progress(
+                        run_id,
+                        f"自定义回归集: {gset.get('name', gset['id'])}",
+                        _pct(),
+                        f"运行 {len(gset.get('cases') or [])} 条业务回归用例...",
+                    )
+                    _record_native_suite(
+                        "golden_set",
+                        f"自定义回归集 ({gset.get('name', gset['id'])})",
+                        lambda: eval_suites.run_golden_set(
+                            gset,
+                            self._run_daemon_generate,
+                            cfg["max_tokens"],
+                            cfg["eval_enable_thinking"],
+                            cfg["eval_temperature"],
+                            cfg["eval_top_p"],
+                            cfg["eval_presence_penalty"],
+                            lambda m: self._log(run_id, m),
+                            _check_cancel,
+                        ),
+                    )
+                done_steps += 1
+
             # 7. EvalScope Text & Single-Image VLM benchmarks (fault-isolated per dataset).
             for group_label, ds_name in all_eval_datasets:
                 _check_cancel()
@@ -1180,6 +1753,10 @@ class EvalManager:
                         limit=per_subset_limit,
                         max_tokens=cfg["max_tokens"],
                         work_dir=tmp_dir / f"es_{ds_name}",
+                        enable_thinking=cfg["eval_enable_thinking"],
+                        temperature=cfg["eval_temperature"],
+                        top_p=cfg["eval_top_p"],
+                        presence_penalty=cfg["eval_presence_penalty"],
                     )
                     ds_result["status"] = "ok"
                     with self._lock:
@@ -1366,6 +1943,10 @@ class EvalManager:
         limit: int,
         max_tokens: int,
         work_dir: Path,
+        enable_thinking: bool = True,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        presence_penalty: float = 0.0,
     ) -> Dict[str, Any]:
         py = _venv_python()
         if py is None:
@@ -1388,6 +1969,14 @@ class EvalManager:
             str(limit),
             "--max-tokens",
             str(max_tokens),
+            "--temperature",
+            str(temperature),
+            "--top-p",
+            str(top_p),
+            "--presence-penalty",
+            str(presence_penalty),
+            "--enable-thinking",
+            "1" if enable_thinking else "0",
             "--work-dir",
             str(work_dir),
             "--out-json",
@@ -1521,6 +2110,10 @@ def _run_worker_cli(argv: List[str]) -> int:
     parser.add_argument("--api-url", required=True)
     parser.add_argument("--limit", type=int, required=True)
     parser.add_argument("--max-tokens", type=int, required=True)
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--presence-penalty", type=float, default=0.0)
+    parser.add_argument("--enable-thinking", type=int, default=1)
     parser.add_argument("--work-dir", required=True)
     parser.add_argument("--out-json", required=True)
     args = parser.parse_args(argv)
@@ -1532,6 +2125,24 @@ def _run_worker_cli(argv: List[str]) -> int:
     from evalscope.run import run_task
 
     work_dir = Path(args.work_dir)
+    enable_thinking = bool(args.enable_thinking)
+    extra_body: Dict[str, Any] = {
+        "enable_speculative": True,
+        "enable_prefix_cache": False,
+        "split_thinking": True,
+        "enable_thinking": enable_thinking,
+        "thinking_budget": int(args.max_tokens * 0.78) if enable_thinking else 0,
+    }
+    if args.presence_penalty > 0.0:
+        extra_body["presence_penalty"] = float(args.presence_penalty)
+    gen_cfg: Dict[str, Any] = {
+        "max_tokens": args.max_tokens,
+        "temperature": float(args.temperature),
+        "top_p": float(args.top_p),
+        "timeout": 600.0,
+        "retries": 2,
+        "extra_body": extra_body,
+    }
     task_cfg = TaskConfig(
         model=args.model,
         model_id=args.model,
@@ -1542,18 +2153,7 @@ def _run_worker_cli(argv: List[str]) -> int:
         dataset_hub="modelscope",
         eval_batch_size=1,
         limit=args.limit,
-        generation_config={
-            "max_tokens": args.max_tokens,
-            "temperature": 0.0,
-            "timeout": 600.0,
-            "retries": 2,
-            "extra_body": {
-                "enable_speculative": True,
-                "enable_prefix_cache": False,
-                "split_thinking": True,
-                "thinking_budget": int(args.max_tokens * 0.78),
-            },
-        },
+        generation_config=gen_cfg,
         work_dir=str(work_dir),
         no_timestamp=True,
         collect_perf=True,
@@ -1568,7 +2168,10 @@ def _run_worker_cli(argv: List[str]) -> int:
     perf_summary = (rep_dict.get("perf_metrics") or {}).get("summary") or {}
     n_samples = int(perf_summary.get("n_samples", 0))
     avg_tps = float((perf_summary.get("throughput") or {}).get("avg_output_tps", 0.0))
-    avg_lat = float((perf_summary.get("latency") or {}).get("mean", 0.0))
+    lat_obj = perf_summary.get("latency") or {}
+    avg_lat = float(lat_obj.get("mean", 0.0))
+    p50_lat = float(lat_obj.get("p50") or lat_obj.get("median") or avg_lat)
+    p95_lat = float(lat_obj.get("p95") or lat_obj.get("max") or avg_lat)
     avg_out_toks = float(((perf_summary.get("usage") or {}).get("output_tokens") or {}).get("mean", 0.0))
 
     rev_n, trunc_n, loop_n, empty_n, bad_cases = _inspect_evalscope_artifacts(work_dir, args.max_tokens)
@@ -1576,10 +2179,12 @@ def _run_worker_cli(argv: List[str]) -> int:
     if effective_n == 0:
         raise RuntimeError(f"Dataset '{args.dataset}' produced 0 valid scored samples")
     denom = max(1, effective_n)
+    score_val = float(score) if isinstance(score, (int, float)) else 0.0
     output = {
         "dataset": args.dataset,
         "group": args.group,
-        "score": float(score) if isinstance(score, (int, float)) else 0.0,
+        "score": score_val,
+        "ci95": eval_suites.wilson_ci95(score_val, effective_n),
         "n_samples": effective_n,
         "truncated_count": trunc_n,
         "loop_count": loop_n,
@@ -1590,6 +2195,8 @@ def _run_worker_cli(argv: List[str]) -> int:
         "avg_output_tokens": avg_out_toks,
         "avg_output_tps": avg_tps,
         "avg_latency_sec": avg_lat,
+        "latency_p50_sec": round(p50_lat, 2),
+        "latency_p95_sec": round(p95_lat, 2),
         "bad_cases": bad_cases,
     }
     Path(args.out_json).write_text(json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8")

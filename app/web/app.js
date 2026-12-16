@@ -335,6 +335,9 @@
     }
   }
 
+  const PELICAN_TEST_PROMPT =
+    "创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画，你不需要任何测试创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画，你不需要任何测试。";
+
   function renderMessages() {
     const container = $("messages");
     container.innerHTML = "";
@@ -351,6 +354,7 @@
             <button class="starter-card" onclick="window.OmniApp.quickPrompt('用表格对比 FlashAttention、GQA 与 QSA 稀疏注意力的时间与显存复杂度，并给出公式。')">📐 表格与数学公式推导</button>
             <button class="starter-card" onclick="window.OmniApp.quickPrompt('用 Python 编写一个带类型注解的异步 LRU 缓存并给出测试用例。')">🐍 Python 算法与代码高亮</button>
             <button class="starter-card" onclick="window.OmniApp.quickPrompt('解释 NVIDIA Blackwell SM121 架构上 NVFP4 块量化与 DFlash2 投机解码的加速原理。')">⚡ Blackwell / DFlash2 原理</button>
+            <button class="starter-card full-span" onclick="window.OmniApp.quickPrompt(window.OmniApp.pelicanPrompt)">🚲 鹈鹕测试（SVG 鹈鹕骑自行车 2D 动画）</button>
           </div>
         </div>`;
       return;
@@ -1023,6 +1027,7 @@
 
   const PALETTE_CMDS = [
     { label: "新建对话", kbd: "N", run: () => { switchView("chat"); createSession(); } },
+    { label: "运行内置测试：鹈鹕测试（SVG 鹈鹕骑自行车 2D 动画）", kbd: "🚲", run: () => { switchView("chat"); createSession(); window.OmniApp.quickPrompt(PELICAN_TEST_PROMPT); } },
     { label: "切换至：对话工作台", kbd: "Ctrl+1", run: () => switchView("chat") },
     { label: "切换至：实时硬件监控", kbd: "Ctrl+2", run: () => switchView("monitor") },
     { label: "切换至：本地模型库", kbd: "Ctrl+3", run: () => switchView("models") },
@@ -1080,6 +1085,7 @@
       $("promptInput").value = text;
       sendMessage();
     },
+    pelicanPrompt: PELICAN_TEST_PROMPT,
     switchModel,
     switchContextTier,
     removeMcp: (idx) => {

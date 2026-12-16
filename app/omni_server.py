@@ -488,6 +488,14 @@ def make_handler(
                 except Exception as exc:
                     self._send_json(409, {"error": {"message": str(exc)}})
                 return
+            if path.startswith("/v1/eval/golden-sets/"):
+                set_id = path[len("/v1/eval/golden-sets/") :]
+                try:
+                    ok = eval_manager.delete_golden_set(set_id)
+                    self._send_json(200, {"deleted": ok, "id": set_id})
+                except Exception as exc:
+                    self._send_json(400, {"error": {"message": str(exc)}})
+                return
             self._send_json(404, {"error": {"message": f"Not found: {path}"}})
 
         def do_GET(self) -> None:
@@ -530,6 +538,17 @@ def make_handler(
                 return
             if path == "/v1/eval/presets":
                 self._send_json(200, eval_manager.get_presets())
+                return
+            if path == "/v1/eval/golden-sets":
+                self._send_json(200, {"golden_sets": eval_manager.list_golden_sets()})
+                return
+            if path.startswith("/v1/eval/golden-sets/"):
+                set_id = path[len("/v1/eval/golden-sets/") :]
+                gset = eval_manager.get_golden_set(set_id)
+                if gset is None:
+                    self._send_json(404, {"error": {"message": "Golden set not found"}})
+                    return
+                self._send_json(200, {"golden_set": gset})
                 return
             if path == "/v1/eval/runs":
                 self._send_json(200, {"runs": eval_manager.list_runs()})
@@ -623,6 +642,18 @@ def make_handler(
                 try:
                     run = eval_manager.start_run(body)
                     self._send_json(200, {"run": run})
+                except Exception as exc:
+                    self._send_json(400, {"error": {"message": str(exc)}})
+                return
+
+            if path == "/v1/eval/golden-sets":
+                try:
+                    saved = eval_manager.save_golden_set(
+                        str(body.get("id") or ""),
+                        str(body.get("name") or ""),
+                        body.get("cases"),
+                    )
+                    self._send_json(200, {"golden_set": saved, "golden_sets": eval_manager.list_golden_sets()})
                 except Exception as exc:
                     self._send_json(400, {"error": {"message": str(exc)}})
                 return
