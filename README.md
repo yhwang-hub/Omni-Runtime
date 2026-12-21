@@ -32,6 +32,7 @@
 | **Qwen3.8-27B NVFP4** | `qwen3.8-27b-nvfp4` | NVFP4 稠密层与 MLP · BF16 注意力与 GDN · BF16 视觉编码器 | **DSpine**（`block=8`） | [qwen3_8_27B_nvfp4.conf](Omni-Runtime/inference/conf/qwen3_8_27B_nvfp4.conf) | `//example:qwen3.8_27B_nvfp4_inference_test` |
 | **Qwen3.8-27B FP8** | `qwen3.8-27b-fp8` | FP8 E4M3FN block-128 · BF16 视觉编码器 | **DSpine**（`block=8`） | [qwen3_8_27B_fp8.conf](Omni-Runtime/inference/conf/qwen3_8_27B_fp8.conf) | `//example:qwen3.8_27B_fp8_inference_test` |
 | **Qwen3-VL-8B** | `qwen3-vl-8b` | FP16 全精度 · 原生 ViT | 自投机 / Prefix Cache | [qwen3_vl_8B_f16.conf](Omni-Runtime/inference/conf/qwen3_vl_8B_f16.conf) | `//example:qwen3_vl_inference_test` |
+| **Alpamayo2-Edge (2.65B VLA)** | `alpamayo2-edge` | BF16 全精度（27L SigLIP2 + 28L Cosmos3-Edge + 28L Action Expert） | **DFlash2** (`block=8`) · `K=6` Batched CoT · 动态 Expert 整图 CUDA Graph | [alpamayo2_edge.conf](Omni-Runtime/inference/conf/alpamayo2_edge.conf) | `//example:alpamayo2_edge_test` |
 
 <a id="highlights"></a>
 
@@ -184,6 +185,8 @@ Omni-Runtime/
 | [tools/convert_qwen3_8_fp8_to_gguf.py](tools/convert_qwen3_8_fp8_to_gguf.py) | 转换 Qwen3.8-27B FP8 权重 → GGUF |
 | [tools/convert_dspine_to_gguf.py](tools/convert_dspine_to_gguf.py) | 转换 DSpine 投机草稿模型 → GGUF |
 | [tools/convert_pi05_to_gguf.py](tools/convert_pi05_to_gguf.py) | 转换 Pi0.5 VLA 模型权重 → GGUF |
+| [tools/convert_alpamayo2_edge_to_gguf.py](tools/convert_alpamayo2_edge_to_gguf.py) | 转换 `nvidia/Alpamayo2-Edge` → `Alpamayo2-Edge-BF16.gguf`（单文件含 Vision / VLM / Expert / 分词器） |
+| [tools/convert_alpamayo2_dflash2_to_gguf.py](tools/convert_alpamayo2_dflash2_to_gguf.py) | 转换 `nvidia/Alpamayo2-Edge-DFlash2` → `Alpamayo2-Edge-DFlash2-BF16.gguf`（81 张量纯 BF16 草稿模型） |
 
 <a id="documentation"></a>
 
@@ -200,3 +203,4 @@ Omni-Runtime/
 | [docs/qwen3_8_fp8.md](docs/qwen3_8_fp8.md) | Qwen3.8-27B-FP8 模型适配与实测数据 |
 | [docs/build_and_test_guide.md](docs/build_and_test_guide.md) | Bazel 构建、测试目标与回归验证指南 |
 | [docs/model_evaluation_guide.md](docs/model_evaluation_guide.md) | 模型效果评估体系、指标详解、Web/CLI 使用指南与 Qwen4-35B-A3B-FP8 优化实战案例 |
+| [docs/alpamayo2_edge.md](docs/alpamayo2_edge.md) | NVIDIA Alpamayo2-Edge VLA 架构、算子、智驾推理流程、GB10 性能优化与 Web VLA 评估系统全解 |

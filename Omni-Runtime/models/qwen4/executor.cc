@@ -25,14 +25,19 @@ Qwen4Executor::Qwen4Executor(const Qwen4Model &model)
 bool Qwen4Executor::Init() {
   ClearError();
   context_.decode_plan.reset();
+  context_.prefill_plan_512.reset();
+  context_.prefill_embedding_512.clear();
   for (auto &plan : context_.verify_plans) {
     plan.reset();
   }
   context_.vision_plan_cache.clear();
+  context_.vision_seen_keys.clear();
   context_.dflash2.reset();
   context_.timer.reset();
   context_.buffers.clear();
   state_.layers.clear();
+  state_.recurrent_state_arena.reset();
+  state_.backup_recurrent_state_arena.reset();
   state_.checkpoints.clear();
   state_.cached_image_path.clear();
   context_.backend = model_.backend();
@@ -96,23 +101,35 @@ bool Qwen4Executor::Execute(const ModelRequest &request, ModelResult *const resu
     effective_request.max_new_tokens = std::min(effective_request.max_new_tokens, remaining);
   }
   const bool is_stochastic = effective_request.IsStochasticSampling();
-  if (is_stochastic) {
+  const bool use_gpu_sampler =
+      is_stochastic && context_.backend->kind() == backend::BackendKind::kCuda;
+  state_.is_stochastic_sampling = use_gpu_sampler;
+  if (is_stochastic && !use_gpu_sampler) {
     effective_request.is_speculative_enabled = false;
   }
-  OMNI_RETURN_VAL_IF(
-      !Prefill(effective_request, prompt, &first_token, output),
-      SetError(error_message().empty() ? graph_config_.error_message() : error_message()));
-
   SamplingConfig sampling_config;
   sampling_config.temperature = effective_request.temperature;
   sampling_config.top_p = effective_request.top_p;
   sampling_config.top_k = effective_request.top_k;
   sampling_config.presence_penalty = effective_request.presence_penalty;
+  const uint64_t resolved_seed =
+      effective_request.seed != 0U ? effective_request.seed : std::random_device{}();
+  if (use_gpu_sampler) {
+    OMNI_RETURN_VAL_IF(!PrepareGpuSampling(sampling_config, resolved_seed), false);
+  }
+  OMNI_RETURN_VAL_IF(
+      !Prefill(effective_request, prompt, &first_token, output),
+      SetError(error_message().empty() ? graph_config_.error_message() : error_message()));
+
   std::vector<uint8_t> present_tokens;
   std::vector<float> logits_host;
-  std::mt19937_64 rng(effective_request.seed != 0U ? effective_request.seed
-                                                   : std::random_device{}());
-  if (is_stochastic) {
+  std::mt19937_64 rng(resolved_seed);
+  if (use_gpu_sampler) {
+    OMNI_RETURN_VAL_IF(!SampleTokensOnGpu(1, nullptr, &first_token) ||
+                           !MarkPresentTokenOnGpu(first_token),
+                       false);
+    state_.pending_token_id = first_token;
+  } else if (is_stochastic) {
     present_tokens.assign(static_cast<size_t>(model_.model_config().vocabulary_size), 0U);
     OMNI_RETURN_VAL_IF(
         !SamplePendingTokenFromLogits(sampling_config, &present_tokens, &logits_host, &rng,
@@ -121,10 +138,10 @@ bool Qwen4Executor::Execute(const ModelRequest &request, ModelResult *const resu
   }
 
   const AutoregressiveRunner::DecodeStep decode_step =
-      [this, is_stochastic, sampling_config, &present_tokens, &logits_host, &rng](
+      [this, is_stochastic, use_gpu_sampler, sampling_config, &present_tokens, &logits_host, &rng](
           int32_t *const token, double *const elapsed_ms) {
         OMNI_RETURN_VAL_IF(!RunDecodeStep(token, elapsed_ms), false);
-        if (is_stochastic) {
+        if (is_stochastic && !use_gpu_sampler) {
           OMNI_RETURN_VAL_IF(
               !SamplePendingTokenFromLogits(sampling_config, &present_tokens, &logits_host, &rng,
                                             token),
@@ -184,6 +201,7 @@ bool Qwen4Executor::EvaluateLogits(const LogitsEvalRequest &request,
   }
   OMNI_RETURN_VAL_IF(static_cast<int32_t>(tokens.size()) > model_.config().max_context_tokens(),
                      SetError("logits evaluation window exceeds max_context_tokens"));
+  state_.is_stochastic_sampling = false;
   OMNI_RETURN_VAL_IF(!ResetState(), false);
 
   LogitsEvalHooks hooks;
@@ -259,10 +277,98 @@ bool Qwen4Executor::AdvancePleHistory(const int32_t *const consumed_tokens, cons
   return true;
 }
 
+bool Qwen4Executor::PrepareGpuSampling(const SamplingConfig &sampling_config, const uint64_t seed) {
+  state_.sampling_config = sampling_config;
+  const float params[2] = {sampling_config.temperature, sampling_config.top_p};
+  const int32_t zero_step = 0;
+  OMNI_RETURN_VAL_IF(
+      !context_.buffers.at("sampling_params")->CopyFromHost(params, sizeof(params)) ||
+          !context_.buffers.at("sampling_seed")->CopyFromHost(&seed, sizeof(seed)) ||
+          !context_.buffers.at("sampling_step")->CopyFromHost(&zero_step, sizeof(zero_step)),
+      SetError("failed to upload GPU sampling parameters"));
+  if (sampling_config.presence_penalty > 0.0F) {
+    state_.present_tokens_host.assign(
+        static_cast<size_t>(model_.model_config().vocabulary_size), 0U);
+    OMNI_RETURN_VAL_IF(!context_.buffers.at("present_tokens")->Fill(0U),
+                       SetError("failed to reset GPU present_tokens buffer"));
+  } else {
+    state_.present_tokens_host.clear();
+  }
+  return true;
+}
+
+bool Qwen4Executor::MarkPresentTokenOnGpu(const int32_t token_id) {
+  if (!state_.is_stochastic_sampling || state_.sampling_config.presence_penalty <= 0.0F ||
+      token_id < 0 || static_cast<size_t>(token_id) >= state_.present_tokens_host.size()) {
+    return true;
+  }
+  if (state_.present_tokens_host[static_cast<size_t>(token_id)] != 0U) {
+    return true;
+  }
+  state_.present_tokens_host[static_cast<size_t>(token_id)] = 1U;
+  const uint8_t one = 1U;
+  const auto slot = memory::Buffer::CreateDeviceBufferView(
+      context_.buffers.at("present_tokens"), static_cast<size_t>(token_id), 1U);
+  OMNI_RETURN_VAL_IF(slot == nullptr || !slot->CopyFromHost(&one, 1U),
+                     SetError("failed to mark present token on GPU"));
+  return true;
+}
+
+bool Qwen4Executor::SampleTokensOnGpu(const int32_t rows, const int32_t *const draft_tokens,
+                                      int32_t *const sampled_tokens) {
+  OMNI_RETURN_VAL_IF(rows <= 0 || rows > kMaxVerifyTokens || sampled_tokens == nullptr,
+                     SetError("invalid GPU sampling row count"));
+  backend::DeviceView draft_view{};
+  if (draft_tokens != nullptr) {
+    OMNI_RETURN_VAL_IF(!context_.buffers.at("sampling_draft_tokens")
+                            ->CopyFromHost(draft_tokens, static_cast<size_t>(rows) * sizeof(int32_t)),
+                       SetError("failed to upload speculative draft tokens for GPU sampling"));
+    draft_view = View("sampling_draft_tokens").Slice(0U, static_cast<size_t>(rows) * sizeof(int32_t));
+  }
+  const int32_t vocab_size = model_.model_config().vocabulary_size;
+  const size_t scalar_bytes = backend::ElementBytes(ComputeType());
+  const backend::DeviceView logits_view =
+      View("logits").Slice(0U, static_cast<size_t>(rows) * vocab_size * scalar_bytes);
+  const backend::DeviceView sample_view =
+      View("sample").Slice(0U, static_cast<size_t>(rows) * sizeof(int32_t));
+  const backend::DeviceView present_view =
+      state_.sampling_config.presence_penalty > 0.0F ? View("present_tokens")
+                                                     : backend::DeviceView{};
+  const backend::MaskedTopPSample op{
+      .logits = logits_view,
+      .rows = rows,
+      .columns = vocab_size,
+      .masked_eos_id = -1,
+      .mask_start_0 = 0,
+      .mask_end_0 = 0,
+      .mask_start_1 = 0,
+      .mask_end_1 = 0,
+      .sampling_params = View("sampling_params"),
+      .seed_buffer = View("sampling_seed"),
+      .suffix_step = View("sampling_step"),
+      .positions = backend::DeviceView{},
+      .output = sample_view,
+      .top_k = state_.sampling_config.top_k,
+      .presence_penalty = state_.sampling_config.presence_penalty,
+      .present_tokens = present_view,
+      .draft_tokens = draft_view,
+  };
+  OMNI_RETURN_VAL_IF(
+      !context_.backend->Compute(ComputeType(), op) ||
+          !context_.buffers.at("sample")->CopyToHost(static_cast<size_t>(rows) * sizeof(int32_t),
+                                                     sampled_tokens),
+      SetError("GPU MaskedTopPSample execution failed"));
+  return true;
+}
+
 bool Qwen4Executor::RunDecodeStep(int32_t *const token, double *const elapsed_ms) {
   OMNI_RETURN_VAL_IF(token == nullptr || elapsed_ms == nullptr || context_.decode_plan == nullptr ||
                          !context_.decode_plan->Run(sizeof(*token), token, elapsed_ms),
                      SetError("resident qwen4 decode graph execution failed"));
+  if (state_.is_stochastic_sampling) {
+    OMNI_RETURN_VAL_IF(!SampleTokensOnGpu(1, nullptr, token) || !MarkPresentTokenOnGpu(*token),
+                       false);
+  }
   if (state_.pending_token_id >= 0) {
     const int32_t consumed = state_.pending_token_id;
     OMNI_RETURN_VAL_IF(!AdvancePleHistory(&consumed, 1), false);
@@ -326,26 +432,10 @@ bool Qwen4Executor::PrepareVerifyPlan(const int32_t token_count) {
 }
 
 bool Qwen4Executor::BackupRecurrentStates() {
-  for (auto &layer_state : state_.layers) {
-    if (layer_state.recurrent != nullptr) {
-      OMNI_RETURN_VAL_IF(
-          !layer_state.backup_convolution->CopyFromBuffer(*layer_state.convolution) ||
-              !layer_state.backup_recurrent->CopyFromBuffer(*layer_state.recurrent),
-          SetError("failed to backup GDN recurrent state"));
-    }
-    if (layer_state.ple_conv_state != nullptr) {
-      OMNI_RETURN_VAL_IF(
-          !layer_state.backup_ple_conv_state->CopyFromBuffer(*layer_state.ple_conv_state),
-          SetError("failed to backup PLE conv state"));
-    }
-    if (layer_state.qsa_pending_keys != nullptr) {
-      OMNI_RETURN_VAL_IF(
-          !layer_state.backup_qsa_pending_keys->CopyFromBuffer(*layer_state.qsa_pending_keys) ||
-              !layer_state.backup_qsa_pending_positions->CopyFromBuffer(
-                  *layer_state.qsa_pending_positions),
-          SetError("failed to backup QSA indexer state"));
-    }
-  }
+  OMNI_RETURN_VAL_IF(
+      state_.recurrent_state_arena == nullptr || state_.backup_recurrent_state_arena == nullptr ||
+          !state_.backup_recurrent_state_arena->CopyFromBuffer(*state_.recurrent_state_arena),
+      SetError("failed to backup Qwen4 recurrent state arena"));
   return true;
 }
 
@@ -453,27 +543,10 @@ bool Qwen4Executor::PrepareReplayPlan(const int32_t step_count) {
 bool Qwen4Executor::ReplayRecurrentStates(const int32_t step_count) {
   OMNI_RETURN_VAL_IF(step_count <= 0 || step_count >= kMaxVerifyTokens,
                      SetError("invalid Qwen4 recurrent replay step count"));
-  const auto &c = model_.model_config();
-  for (int32_t layer = 0; layer < c.layer_count; ++layer) {
-    auto &layer_state = state_.layers[static_cast<size_t>(layer)];
-    if (c.HasPle(layer)) {
-      OMNI_RETURN_VAL_IF(
-          !layer_state.ple_conv_state->CopyFromBuffer(*layer_state.backup_ple_conv_state),
-          SetError("failed to restore PLE conv state"));
-    }
-    if (c.IsRecurrent(layer)) {
-      OMNI_RETURN_VAL_IF(
-          !layer_state.convolution->CopyFromBuffer(*layer_state.backup_convolution) ||
-              !layer_state.recurrent->CopyFromBuffer(*layer_state.backup_recurrent),
-          SetError("failed to restore GDN recurrent state"));
-    } else {
-      OMNI_RETURN_VAL_IF(
-          !layer_state.qsa_pending_keys->CopyFromBuffer(*layer_state.backup_qsa_pending_keys) ||
-              !layer_state.qsa_pending_positions->CopyFromBuffer(
-                  *layer_state.backup_qsa_pending_positions),
-          SetError("failed to restore QSA indexer state"));
-    }
-  }
+  OMNI_RETURN_VAL_IF(
+      state_.recurrent_state_arena == nullptr || state_.backup_recurrent_state_arena == nullptr ||
+          !state_.recurrent_state_arena->CopyFromBuffer(*state_.backup_recurrent_state_arena),
+      SetError("failed to restore Qwen4 recurrent state arena"));
   OMNI_RETURN_VAL_IF(!PrepareReplayPlan(step_count), false);
   // Upload compact [3, step_count] positions matching QsaIndexCompress's token_count stride.
   std::vector<int32_t> replay_positions(static_cast<size_t>(step_count) * 3U);
@@ -522,6 +595,14 @@ bool Qwen4Executor::RunVerifyStep(const std::vector<int32_t> &input_tokens,
   OMNI_RETURN_VAL_IF(
       !plan->Run(static_cast<size_t>(count) * sizeof(int32_t), predictions->data(), elapsed_ms),
       SetError("resident qwen4 verify graph execution failed"));
+  if (state_.is_stochastic_sampling) {
+    std::array<int32_t, kMaxVerifyTokens> verify_drafts{};
+    for (int32_t i = 0; i + 1 < count; ++i) {
+      verify_drafts[static_cast<size_t>(i)] = input_tokens[static_cast<size_t>(i + 1)];
+    }
+    verify_drafts[static_cast<size_t>(count - 1)] = -1;
+    OMNI_RETURN_VAL_IF(!SampleTokensOnGpu(count, verify_drafts.data(), predictions->data()), false);
+  }
   return true;
 }
 
@@ -536,8 +617,11 @@ bool Qwen4Executor::CommitVerifyStep(const int32_t accepted_step_count, const in
   for (int32_t i = 0; i < accepted_step_count &&
                       i < static_cast<int32_t>(state_.pending_verify_tokens.size());
        ++i) {
-    state_.cached_tokens.push_back(state_.pending_verify_tokens[static_cast<size_t>(i)]);
+    const int32_t tok = state_.pending_verify_tokens[static_cast<size_t>(i)];
+    state_.cached_tokens.push_back(tok);
+    OMNI_RETURN_VAL_IF(!MarkPresentTokenOnGpu(tok), false);
   }
+  OMNI_RETURN_VAL_IF(!MarkPresentTokenOnGpu(next_token), false);
   if (context_.dflash2 != nullptr) {
     OMNI_RETURN_VAL_IF(!context_.dflash2->AppendContext(View("tapped_hidden"), accepted_step_count),
                        SetError(context_.dflash2->error_message()));
@@ -573,47 +657,13 @@ bool Qwen4Executor::SavePrefixCheckpoint(const std::vector<int32_t> &tokens,
   checkpoint.next_rope_position = next_rope_position;
   checkpoint.ple_history = state_.ple_history_host;
   size_t ignored_bytes = 0U;
-  for (const LayerState &layer_state : state_.layers) {
-    if (layer_state.recurrent != nullptr) {
-      memory::BufferPtr conv_copy;
-      memory::BufferPtr rec_copy;
-      OMNI_RETURN_VAL_IF(
-          !memory::AllocateDeviceBuffer(context_.backend, layer_state.convolution->size_bytes(),
-                                        &ignored_bytes, &conv_copy) ||
-              !memory::AllocateDeviceBuffer(context_.backend, layer_state.recurrent->size_bytes(),
-                                            &ignored_bytes, &rec_copy) ||
-              !conv_copy->CopyFromBuffer(*layer_state.convolution) ||
-              !rec_copy->CopyFromBuffer(*layer_state.recurrent),
-          SetError("failed to save Qwen4 GDN prefix checkpoint"));
-      checkpoint.conv_states.push_back(std::move(conv_copy));
-      checkpoint.recurrent_states.push_back(std::move(rec_copy));
-    }
-    if (layer_state.ple_conv_state != nullptr) {
-      memory::BufferPtr ple_copy;
-      OMNI_RETURN_VAL_IF(
-          !memory::AllocateDeviceBuffer(context_.backend, layer_state.ple_conv_state->size_bytes(),
-                                        &ignored_bytes, &ple_copy) ||
-              !ple_copy->CopyFromBuffer(*layer_state.ple_conv_state),
-          SetError("failed to save Qwen4 PLE prefix checkpoint"));
-      checkpoint.ple_conv_states.push_back(std::move(ple_copy));
-    }
-    if (layer_state.qsa_pending_keys != nullptr) {
-      memory::BufferPtr pk_copy;
-      memory::BufferPtr pp_copy;
-      OMNI_RETURN_VAL_IF(
+  OMNI_RETURN_VAL_IF(
+      state_.recurrent_state_arena == nullptr ||
           !memory::AllocateDeviceBuffer(context_.backend,
-                                        layer_state.qsa_pending_keys->size_bytes(), &ignored_bytes,
-                                        &pk_copy) ||
-              !memory::AllocateDeviceBuffer(context_.backend,
-                                            layer_state.qsa_pending_positions->size_bytes(),
-                                            &ignored_bytes, &pp_copy) ||
-              !pk_copy->CopyFromBuffer(*layer_state.qsa_pending_keys) ||
-              !pp_copy->CopyFromBuffer(*layer_state.qsa_pending_positions),
-          SetError("failed to save Qwen4 QSA prefix checkpoint"));
-      checkpoint.qsa_pending_keys.push_back(std::move(pk_copy));
-      checkpoint.qsa_pending_positions.push_back(std::move(pp_copy));
-    }
-  }
+                                        state_.recurrent_state_arena->size_bytes(), &ignored_bytes,
+                                        &checkpoint.recurrent_state_snapshot) ||
+          !checkpoint.recurrent_state_snapshot->CopyFromBuffer(*state_.recurrent_state_arena),
+      SetError("failed to save Qwen4 prefix checkpoint arena"));
   if (context_.dflash2 != nullptr) {
     OMNI_RETURN_VAL_IF(!context_.dflash2->SaveState(&checkpoint.dflash2_snapshot),
                        SetError("failed to save DFlash2 prefix checkpoint"));
@@ -624,38 +674,10 @@ bool Qwen4Executor::SavePrefixCheckpoint(const std::vector<int32_t> &tokens,
 }
 
 bool Qwen4Executor::RestorePrefixCheckpoint(const PrefixCheckpoint &checkpoint) {
-  size_t rec_idx = 0U;
-  size_t ple_idx = 0U;
-  size_t qsa_idx = 0U;
-  for (LayerState &layer_state : state_.layers) {
-    if (layer_state.recurrent != nullptr) {
-      OMNI_RETURN_VAL_IF(
-          rec_idx >= checkpoint.conv_states.size() ||
-              rec_idx >= checkpoint.recurrent_states.size() ||
-              !layer_state.convolution->CopyFromBuffer(*checkpoint.conv_states[rec_idx]) ||
-              !layer_state.recurrent->CopyFromBuffer(*checkpoint.recurrent_states[rec_idx]),
-          SetError("failed to restore Qwen4 GDN prefix checkpoint"));
-      ++rec_idx;
-    }
-    if (layer_state.ple_conv_state != nullptr) {
-      OMNI_RETURN_VAL_IF(
-          ple_idx >= checkpoint.ple_conv_states.size() ||
-              !layer_state.ple_conv_state->CopyFromBuffer(*checkpoint.ple_conv_states[ple_idx]),
-          SetError("failed to restore Qwen4 PLE prefix checkpoint"));
-      ++ple_idx;
-    }
-    if (layer_state.qsa_pending_keys != nullptr) {
-      OMNI_RETURN_VAL_IF(
-          qsa_idx >= checkpoint.qsa_pending_keys.size() ||
-              qsa_idx >= checkpoint.qsa_pending_positions.size() ||
-              !layer_state.qsa_pending_keys->CopyFromBuffer(
-                  *checkpoint.qsa_pending_keys[qsa_idx]) ||
-              !layer_state.qsa_pending_positions->CopyFromBuffer(
-                  *checkpoint.qsa_pending_positions[qsa_idx]),
-          SetError("failed to restore Qwen4 QSA prefix checkpoint"));
-      ++qsa_idx;
-    }
-  }
+  OMNI_RETURN_VAL_IF(
+      state_.recurrent_state_arena == nullptr || checkpoint.recurrent_state_snapshot == nullptr ||
+          !state_.recurrent_state_arena->CopyFromBuffer(*checkpoint.recurrent_state_snapshot),
+      SetError("failed to restore Qwen4 prefix checkpoint arena"));
   state_.ple_history_host = checkpoint.ple_history;
   OMNI_RETURN_VAL_IF(
       !context_.buffers.at("ple_history")->CopyDataFromVector(state_.ple_history_host),
@@ -726,6 +748,10 @@ bool Qwen4Executor::Prefill(const GenerationRequest &request, const qwen3::Promp
     OMNI_RETURN_VAL_IF(!ResetState(), false);
   }
 
+  const int32_t dflash2_window_start =
+      context_.dflash2 != nullptr ? std::max(start, total - context_.dflash2->sliding_window())
+                                  : total;
+
   for (int32_t first = start; first < total;) {
     int32_t segment_end = total;
     if (prompt.image_offset > first) {
@@ -735,26 +761,52 @@ bool Qwen4Executor::Prefill(const GenerationRequest &request, const qwen3::Promp
     }
     const int32_t count = std::min(kPrefillBatchTokens, segment_end - first);
     OMNI_RETURN_VAL_IF(count <= 0, SetError("invalid multimodal prefill segment"));
-    std::vector<backend::ComputeNode> nodes;
-    std::vector<backend::ComputeNode> embedding;
-    OMNI_RETURN_VAL_IF(!MakeLanguageNodes(count, first, false, false, &embedding, &nodes), false);
-    std::unique_ptr<backend::ExecutionPlan> plan;
-    backend::Allocation readback = context_.buffers.at("sample")->allocation();
-    readback.size_bytes = sizeof(int32_t);
-    OMNI_RETURN_VAL_IF(
-        !context_.backend->CreateExecutionPlan(ComputeType(), nodes, readback, &plan),
-        SetError("failed to prepare qwen4 prefill graph"));
+    std::unique_ptr<backend::ExecutionPlan> dynamic_plan;
+    std::vector<backend::ComputeNode> dynamic_embedding;
+    backend::ExecutionPlan *active_plan = nullptr;
+    const std::vector<backend::ComputeNode> *active_embedding = nullptr;
+    const bool use_resident_512 = (count == kPrefillBatchTokens);
+    if (use_resident_512) {
+      if (context_.prefill_plan_512 == nullptr) {
+        std::vector<backend::ComputeNode> nodes;
+        context_.prefill_embedding_512.clear();
+        OMNI_RETURN_VAL_IF(!MakeLanguageNodes(kPrefillBatchTokens, -1, false, false,
+                                              &context_.prefill_embedding_512, &nodes),
+                           false);
+        backend::Allocation readback = context_.buffers.at("sample")->allocation();
+        readback.size_bytes = sizeof(int32_t);
+        OMNI_RETURN_VAL_IF(!context_.backend->CreateExecutionPlan(
+                               ComputeType(), nodes, readback, &context_.prefill_plan_512),
+                           SetError("failed to prepare resident qwen4 prefill-512 graph"));
+      }
+      active_plan = context_.prefill_plan_512.get();
+      active_embedding = &context_.prefill_embedding_512;
+    } else {
+      std::vector<backend::ComputeNode> nodes;
+      OMNI_RETURN_VAL_IF(!MakeLanguageNodes(count, first, false, false, &dynamic_embedding, &nodes),
+                         false);
+      backend::Allocation readback = context_.buffers.at("sample")->allocation();
+      readback.size_bytes = sizeof(int32_t);
+      OMNI_RETURN_VAL_IF(
+          !context_.backend->CreateExecutionPlan(ComputeType(), nodes, readback, &dynamic_plan),
+          SetError("failed to prepare qwen4 prefill graph"));
+      active_plan = dynamic_plan.get();
+      active_embedding = &dynamic_embedding;
+    }
     std::vector<int32_t> positions(static_cast<size_t>(count) * 3U);
     for (int32_t axis = 0; axis < 3; ++axis) {
       std::copy_n(prompt.positions.begin() + static_cast<size_t>(axis) * total + first, count,
                   positions.begin() + static_cast<size_t>(axis) * count);
     }
-    OMNI_RETURN_VAL_IF(!context_.timer->Start() ||
-                           !context_.buffers.at("tokens")->CopyFromHost(
-                               prompt.tokens.data() + first, count * sizeof(int32_t)) ||
-                           !context_.buffers.at("positions")->CopyDataFromVector(positions),
-                       SetError("failed to upload prefill inputs"));
-    for (const auto &node : embedding) {
+    OMNI_RETURN_VAL_IF(
+        !context_.timer->Start() ||
+            (use_resident_512 &&
+             !context_.buffers.at("cache_position")->CopyFromHost(&first, sizeof(first))) ||
+            !context_.buffers.at("tokens")->CopyFromHost(prompt.tokens.data() + first,
+                                                         count * sizeof(int32_t)) ||
+            !context_.buffers.at("positions")->CopyDataFromVector(positions),
+        SetError("failed to upload prefill inputs"));
+    for (const auto &node : *active_embedding) {
       OMNI_RETURN_VAL_IF(!context_.backend->Compute(ComputeType(), node.operation),
                          SetError("failed to execute token embedding"));
     }
@@ -773,13 +825,30 @@ bool Qwen4Executor::Prefill(const GenerationRequest &request, const qwen3::Promp
     }
     double graph_ms = 0.0;
     double elapsed_ms = 0.0;
-    OMNI_RETURN_VAL_IF(!plan->Run(sizeof(*next_token), next_token, &graph_ms) ||
+    OMNI_RETURN_VAL_IF(!active_plan->Run(sizeof(*next_token), next_token, &graph_ms) ||
                            !context_.timer->Stop(&elapsed_ms),
                        SetError("qwen4 prefill execution failed"));
     OMNI_RETURN_VAL_IF(!AdvancePleHistory(prompt.tokens.data() + first, count), false);
     if (context_.dflash2 != nullptr) {
-      OMNI_RETURN_VAL_IF(!context_.dflash2->AppendContext(View("tapped_hidden"), count),
-                         SetError(context_.dflash2->error_message()));
+      const int32_t chunk_end = first + count;
+      if (chunk_end <= dflash2_window_start) {
+        OMNI_RETURN_VAL_IF(!context_.dflash2->AdvanceRingPositionOnly(count),
+                           SetError(context_.dflash2->error_message()));
+      } else if (first < dflash2_window_start) {
+        const int32_t skip = dflash2_window_start - first;
+        const int32_t keep = count - skip;
+        const size_t row_bytes =
+            static_cast<size_t>(context_.dflash2->tap_concat_dim()) * sizeof(uint16_t);
+        const backend::DeviceView sliced_tap =
+            View("tapped_hidden")
+                .Slice(static_cast<size_t>(skip) * row_bytes, static_cast<size_t>(keep) * row_bytes);
+        OMNI_RETURN_VAL_IF(!context_.dflash2->AdvanceRingPositionOnly(skip) ||
+                               !context_.dflash2->AppendContext(sliced_tap, keep),
+                           SetError(context_.dflash2->error_message()));
+      } else {
+        OMNI_RETURN_VAL_IF(!context_.dflash2->AppendContext(View("tapped_hidden"), count),
+                           SetError(context_.dflash2->error_message()));
+      }
     }
     result->prefill_time_ms += elapsed_ms;
     first += count;
@@ -869,35 +938,57 @@ bool Qwen4Executor::EncodeImage(const GenerationRequest &request, qwen3::Prompt 
       break;
     }
   }
+  std::vector<backend::ComputeNode> direct_nodes;
   if (active_plan == nullptr) {
     auto bindings = Bindings();
     OMNI_RETURN_VAL_IF(
         !qwen3::BindVisionDimensions(v, grid, width_pixels, height_pixels, &bindings), false);
     std::vector<backend::ComputeNode> nodes;
     OMNI_RETURN_VAL_IF(!graph_config_.AppendSections({"vision"}, bindings, {}, &nodes), false);
-    const auto readback = memory::Buffer::CreateDeviceBufferView(
-        context_.buffers.at("image_embedding"), 0U, backend::ElementBytes(ComputeType()));
-    std::unique_ptr<backend::ExecutionPlan> new_plan;
-    OMNI_RETURN_VAL_IF(
-        readback == nullptr ||
-            !context_.backend->CreateExecutionPlan(ComputeType(), nodes, readback->allocation(),
-                                                   &new_plan),
-        SetError("failed to prepare qwen4 vision graph"));
-    if (context_.vision_plan_cache.size() >= kMaxVisionPlanCacheEntries) {
-      context_.vision_plan_cache.erase(context_.vision_plan_cache.begin());
+    const auto seen_it =
+        std::find(context_.vision_seen_keys.begin(), context_.vision_seen_keys.end(), key);
+    if (seen_it == context_.vision_seen_keys.end()) {
+      // First-seen resolution: run directly without paying CUDA Graph capture overhead.
+      if (context_.vision_seen_keys.size() >= kMaxVisionSeenKeys) {
+        context_.vision_seen_keys.erase(context_.vision_seen_keys.begin());
+      }
+      context_.vision_seen_keys.push_back(key);
+      direct_nodes = std::move(nodes);
+    } else {
+      // Repeated resolution (>= 2nd hit): promote to a resident CUDA Graph.
+      const auto readback = memory::Buffer::CreateDeviceBufferView(
+          context_.buffers.at("image_embedding"), 0U, backend::ElementBytes(ComputeType()));
+      std::unique_ptr<backend::ExecutionPlan> new_plan;
+      OMNI_RETURN_VAL_IF(
+          readback == nullptr ||
+              !context_.backend->CreateExecutionPlan(ComputeType(), nodes, readback->allocation(),
+                                                     &new_plan),
+          SetError("failed to prepare qwen4 vision graph"));
+      if (context_.vision_plan_cache.size() >= kMaxVisionPlanCacheEntries) {
+        context_.vision_plan_cache.erase(context_.vision_plan_cache.begin());
+      }
+      active_plan = new_plan.get();
+      context_.vision_plan_cache.push_back(VisionPlanEntry{.key = key, .plan = std::move(new_plan)});
     }
-    active_plan = new_plan.get();
-    context_.vision_plan_cache.push_back(VisionPlanEntry{.key = key, .plan = std::move(new_plan)});
   }
   uint32_t sentinel = 0U;
   double graph_ms = 0.0;
   double elapsed_ms = 0.0;
   OMNI_RETURN_VAL_IF(!context_.timer->Start() ||
-                         !context_.buffers.at("vision_source")->CopyDataFromVector(pixels) ||
-                         !active_plan->Run(backend::ElementBytes(ComputeType()), &sentinel,
-                                           &graph_ms) ||
-                         !context_.timer->Stop(&elapsed_ms),
-                     SetError("qwen4 vision execution failed"));
+                         !context_.buffers.at("vision_source")->CopyDataFromVector(pixels),
+                     SetError("qwen4 vision input upload failed"));
+  if (active_plan != nullptr) {
+    OMNI_RETURN_VAL_IF(!active_plan->Run(backend::ElementBytes(ComputeType()), &sentinel,
+                                         &graph_ms),
+                       SetError("qwen4 vision execution failed"));
+  } else {
+    for (const auto &node : direct_nodes) {
+      OMNI_RETURN_VAL_IF(!context_.backend->Compute(ComputeType(), node.operation),
+                         SetError("qwen4 direct vision execution failed"));
+    }
+  }
+  OMNI_RETURN_VAL_IF(!context_.timer->Stop(&elapsed_ms),
+                     SetError("qwen4 vision timer synchronization failed"));
   prompt->image_tokens = grid.merged_token_count;
   prompt->image_grid_height = grid.height_patches / v.merge_size;
   prompt->image_grid_width = grid.width_patches / v.merge_size;

@@ -99,12 +99,22 @@ public:
   bool Reset();
   bool SaveState(StateSnapshot *const snapshot) const;
   bool RestoreState(const StateSnapshot &snapshot);
+  bool AdvanceRingPositionOnly(const int32_t token_count);
   bool AppendContext(const backend::DeviceView &tapped_hidden, const int32_t token_count);
   bool Propose(const int32_t anchor_token, const int32_t max_draft_tokens,
                std::vector<int32_t> *const draft_tokens, double *const elapsed_ms);
 
   int32_t block_size() const {
     return block_size_;
+  }
+
+  int32_t sliding_window() const {
+    return model_.config().sliding_window;
+  }
+
+  int32_t tap_concat_dim() const {
+    return static_cast<int32_t>(model_.config().target_layer_ids.size()) *
+           model_.config().hidden_size;
   }
 
   const std::string &error_message() const {

@@ -33,6 +33,7 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 import eval_suites
+import vla_eval
 
 
 DEFAULT_VENV_DIR = Path(os.environ.get("OMNI_EVAL_VENV", str(Path.home() / ".cache" / "omni-runtime" / "eval-venv")))
@@ -91,8 +92,17 @@ def compute_per_subset_limit(dataset: str, target_total_limit: int) -> int:
         return max(1, target_total_limit)
     return max(1, int(round(target_total_limit / subsets)))
 
+def get_model_category(model_key: str) -> str:
+    """Classifies a registered model alias into 'vla' (autonomous-driving VLA) or 'vlm' (multimodal LLM)."""
+    key = (model_key or "").strip().lower()
+    if key.startswith("alpamayo"):
+        return "vla"
+    return "vlm"
+
+
 EVAL_PRESETS: Dict[str, Dict[str, Any]] = {
     "ppl_only": {
+        "category": "vlm",
         "name": "底层数值体检 (PPL / 长上下文 / KLD)",
         "description": "秒级运行 WikiText-2 短窗 PPL、长上下文位置分桶 PPL、可选 KLD 量化对比与机制 A/B。",
         "enable_ppl": True,
@@ -122,6 +132,7 @@ EVAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "eval_presence_penalty": 0.0,
     },
     "long_perf": {
+        "category": "vlm",
         "name": "长上下文与引擎专项 (NIAH / 性能阶梯 / Agent)",
         "description": "专注验证 QSA 长上下文大海捞针热力图 (4K~32K)、TTFT/TPOT 性能阶梯、思考 A/B、工具调用/JSON、多轮记忆与视觉鲁棒性。",
         "enable_ppl": False,
@@ -151,7 +162,8 @@ EVAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "eval_presence_penalty": 0.0,
     },
     "quick": {
-        "name": "快速全维体检 (~4-6 分钟)",
+        "category": "vlm",
+        "name": "多模态大语言模型快速体检 (~4-6 分钟)",
         "description": "覆盖 PPL + 长上下文 + 机制/思考 A/B + 8K 大海捞针 + 性能阶梯 + 工具/JSON + 代码与核心纯文本/VLM 冒烟。",
         "enable_ppl": True,
         "ppl_windows": 4,
@@ -180,8 +192,9 @@ EVAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "eval_presence_penalty": 0.0,
     },
     "standard": {
-        "name": "标准全面评估 (全维度基线)",
-        "description": "16 窗 PPL + 4K 分桶 + 32K 大海捞针 + 性能阶梯 + 全套 A/B + 工具/多轮/视觉鲁棒 + 全量文本(含代码)与 VLM(含中文/文档)基准。",
+        "category": "vlm",
+        "name": "多模态大语言模型标准全面评估 (全维度基线)",
+        "description": "专为多模态大语言模型设计的全量基准：16 窗 PPL + 4K 分桶 + 32K 大海捞针 + 性能阶梯 + 全套 A/B + 工具/多轮/视觉鲁棒 + 全量纯文本(6 项)与多模态 VLM(9 项)数据集。",
         "enable_ppl": True,
         "ppl_windows": 16,
         "enable_long_ppl": True,
@@ -214,6 +227,82 @@ EVAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "limit": 30,
         "max_tokens": 4096,
         "eval_enable_thinking": True,
+        "eval_temperature": 0.0,
+        "eval_top_p": 1.0,
+        "eval_presence_penalty": 0.0,
+    },
+    "alpamayo_vla": {
+        "category": "vla",
+        "name": "智能驾驶 VLA 标准全面评估 (NCore 真实路采 + 性能)",
+        "description": "专为 Alpamayo 类智能驾驶 VLA 模型设计：基于 ModelScope PhysicalAI-AV-NCore 真实 6 相机路采场景与内置场景运行开环轨迹预测（minADE_6@5s / FDE / 动作边界）、分段时延画像与真实视频轨迹回放。",
+        "enable_ppl": False,
+        "ppl_windows": 4,
+        "enable_long_ppl": False,
+        "long_context_size": 2048,
+        "long_bucket_size": 512,
+        "enable_spec_ab": False,
+        "enable_cache_ab": False,
+        "enable_thinking_ab": False,
+        "enable_niah": False,
+        "niah_lengths": [4096],
+        "niah_depths": [50],
+        "enable_perf_ladder": False,
+        "perf_lengths": [512, 2048],
+        "enable_tool_json": False,
+        "enable_multiturn": False,
+        "enable_vision_robust": False,
+        "enable_vla_openloop": True,
+        "vla_clip_ids": [],
+        "vla_num_samples": 6,
+        "vla_diffusion_steps": 10,
+        "vla_temperature": 0.6,
+        "vla_top_p": 0.98,
+        "vla_max_cot_tokens": 128,
+        "vla_render_video": True,
+        "golden_set_id": "",
+        "text_datasets": [],
+        "vlm_datasets": [],
+        "limit": 3,
+        "max_tokens": 512,
+        "eval_enable_thinking": False,
+        "eval_temperature": 0.0,
+        "eval_top_p": 1.0,
+        "eval_presence_penalty": 0.0,
+    },
+    "alpamayo_vla_vqa": {
+        "category": "vla",
+        "name": "智能驾驶 VLA + 视觉问答联合评估",
+        "description": "在 ModelScope NCore 真实 6 相机开环轨迹评测（K=6 候选）的基础上，叠加 RealWorldQA / MMStar 驾驶视觉理解与视觉边界鲁棒性检查。",
+        "enable_ppl": False,
+        "ppl_windows": 4,
+        "enable_long_ppl": False,
+        "long_context_size": 2048,
+        "long_bucket_size": 512,
+        "enable_spec_ab": False,
+        "enable_cache_ab": False,
+        "enable_thinking_ab": False,
+        "enable_niah": False,
+        "niah_lengths": [4096],
+        "niah_depths": [50],
+        "enable_perf_ladder": False,
+        "perf_lengths": [512, 2048],
+        "enable_tool_json": False,
+        "enable_multiturn": False,
+        "enable_vision_robust": True,
+        "enable_vla_openloop": True,
+        "vla_clip_ids": [],
+        "vla_num_samples": 6,
+        "vla_diffusion_steps": 10,
+        "vla_temperature": 0.6,
+        "vla_top_p": 0.98,
+        "vla_max_cot_tokens": 128,
+        "vla_render_video": True,
+        "golden_set_id": "",
+        "text_datasets": [],
+        "vlm_datasets": ["real_world_qa", "mm_star"],
+        "limit": 5,
+        "max_tokens": 512,
+        "eval_enable_thinking": False,
         "eval_temperature": 0.0,
         "eval_top_p": 1.0,
         "eval_presence_penalty": 0.0,
@@ -435,6 +524,17 @@ def compute_overall(results: Dict[str, Any]) -> Dict[str, Any]:
             overall["vision_robust_score"] = s.get("score")
         elif sname == "golden_set":
             overall["golden_set_score"] = s.get("score")
+    vla = results.get("vla_openloop")
+    if isinstance(vla, dict) and vla.get("num_clips"):
+        overall["vla_min_ade_5s_m"] = vla.get("min_ade_5s_m")
+        overall["vla_real_min_ade_5s_m"] = vla.get("real_min_ade_5s_m")
+        overall["vla_real_num_clips"] = vla.get("real_num_clips", 0)
+        overall["vla_min_fde_5s_m"] = vla.get("min_fde_5s_m")
+        overall["vla_e2e_p50_ms"] = vla.get("e2e_p50_ms")
+        overall["vla_control_hz"] = vla.get("control_hz_p50")
+        overall["vla_expert_p50_ms"] = vla.get("expert_p50_ms")
+        if vla.get("peak_gpu_memory_gb") is not None:
+            overall["peak_gpu_memory_gb"] = vla.get("peak_gpu_memory_gb")
     return overall
 
 
@@ -635,6 +735,43 @@ def build_evaluation_summary(run: Dict[str, Any]) -> Dict[str, Any]:
                 warnings.append(f"工程专项套件得分偏低（均分 {avg_nat * 100:.1f}%：{'；'.join(segs)}）。")
             dimensions.append({"name": "工具/多轮/视觉鲁棒专项", "level": slvl, "detail": "；".join(segs) + "。"})
 
+    # 3.8 Alpamayo VLA open-loop driving trajectory evaluation
+    vla = res.get("vla_openloop")
+    if isinstance(vla, dict) and vla.get("num_clips"):
+        ade5 = vla.get("min_ade_5s_m")
+        fde5 = vla.get("min_fde_5s_m")
+        e2e = float(vla.get("e2e_p50_ms", 0.0))
+        hz = float(vla.get("control_hz_p50", 0.0))
+        oob = float(vla.get("action_oob_rate", 0.0)) * 100.0
+        if isinstance(ade5, (int, float)):
+            if ade5 <= 1.2 and oob < 1.0:
+                vlvl = "ok"
+                highlights.append(
+                    f"VLA 轨迹精度良好（minADE_{vla.get('num_samples', 1)}@5s={ade5:.3f}m，E2E P50={e2e:.0f}ms / {hz:.2f}Hz）"
+                )
+            elif ade5 <= 3.0:
+                vlvl = "warn"
+                minor_issues += 1
+                warnings.append(f"VLA 轨迹误差偏大（minADE@5s={ade5:.3f}m，动作越界率 {oob:.1f}%），建议查看下方轨迹回放视频。")
+            else:
+                vlvl = "err"
+                severe_issues += 1
+                warnings.append(f"VLA 轨迹偏离显著（minADE@5s={ade5:.3f}m），请核查相机标定、历史位姿坐标系或扩散采样参数。")
+            vdetail = (
+                f"完成 {vla['num_clips']} 个场景 × K={vla.get('num_samples', 1)} 候选评测："
+                f"minADE@5s={ade5:.3f}m，minFDE@5s={fde5 if fde5 is not None else 0.0:.3f}m，"
+                f"动作越界率 {oob:.1f}%；Vision P50={vla.get('vision_p50_ms', 0.0):.1f}ms，"
+                f"Expert(10步) P50={vla.get('expert_p50_ms', 0.0):.1f}ms，"
+                f"端到端 P50={e2e:.1f}ms ({hz:.2f} Hz)，显存 {vla.get('peak_gpu_memory_gb', 0.0):.2f} GiB。"
+            )
+        else:
+            vlvl = "ok"
+            vdetail = (
+                f"完成 {vla['num_clips']} 个无 GT 场景推理：端到端 P50={e2e:.1f}ms ({hz:.2f} Hz)，"
+                f"Expert P50={vla.get('expert_p50_ms', 0.0):.1f}ms。"
+            )
+        dimensions.append({"name": "VLA 自动驾驶轨迹规划", "level": vlvl, "detail": vdetail})
+
     # 4. Task benchmarks (Text & VLM)
     if benchmarks:
         ok_benches = [
@@ -824,7 +961,42 @@ def render_markdown_report(run: Dict[str, Any]) -> str:
         if overall.get("golden_set_score") is not None:
             lines.append(f"| 自定义回归集 (Golden Set) | {overall['golden_set_score'] * 100:.2f}% |")
         if overall.get("peak_gpu_memory_gb") is not None:
-            lines.append(f"| 阶梯压测峰值显存 | {overall['peak_gpu_memory_gb']:.2f} GiB |")
+            lines.append(f"| 峰值显存 | {overall['peak_gpu_memory_gb']:.2f} GiB |")
+        if overall.get("vla_min_ade_5s_m") is not None:
+            lines.append(f"| VLA minADE@5s | {overall['vla_min_ade_5s_m']:.4f} m |")
+        if overall.get("vla_min_fde_5s_m") is not None:
+            lines.append(f"| VLA minFDE@5s | {overall['vla_min_fde_5s_m']:.4f} m |")
+        if overall.get("vla_e2e_p50_ms") is not None:
+            lines.append(
+                f"| VLA 端到端 P50 | {overall['vla_e2e_p50_ms']:.1f} ms ({overall.get('vla_control_hz', 0.0):.2f} Hz) |"
+            )
+        lines.append("")
+
+    vla = res.get("vla_openloop")
+    if isinstance(vla, dict) and vla.get("clips"):
+        real_n = int(vla.get("real_num_clips") or 0)
+        real_part = (
+            f" · **真实路采 ({real_n} 场景) minADE@5s** `{vla['real_min_ade_5s_m']:.3f} m`"
+            if real_n > 0 and isinstance(vla.get("real_min_ade_5s_m"), (int, float))
+            else ""
+        )
+        lines += [
+            f"## Alpamayo VLA 开环轨迹评测 (K={vla.get('num_samples', 1)}, {vla.get('diffusion_steps', 10)} 步扩散)",
+            "",
+            f"- **性能画像 (P50)**: Vision(22帧) `{vla.get('vision_p50_ms', 0.0):.1f} ms` · Prefill `{vla.get('prefill_tps_p50', 0.0):.0f} tok/s` · CoT Decode `{vla.get('decode_tps_p50', 0.0):.1f} tok/s` · Expert `{vla.get('expert_p50_ms', 0.0):.1f} ms` · E2E `{vla.get('e2e_p50_ms', 0.0):.1f} ms ({vla.get('control_hz_p50', 0.0):.2f} Hz)` · 显存 `{vla.get('peak_gpu_memory_gb', 0.0):.2f} GiB`{real_part}",
+            "",
+            "| 场景 | 类型 | 导航指令 | minADE@1s (m) | minADE@3s (m) | minADE@5s (m) | minFDE@5s (m) | 越界率 | 总耗时 (ms) | CoT 摘要 |",
+            "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        ]
+        for c in vla["clips"]:
+            fmt_m = lambda v: f"{v:.3f}" if isinstance(v, (int, float)) else "-"
+            cot_short = str(c.get("reasoning_text", "")).replace("\n", " ")[:48]
+            kind = "真实路采" if c.get("has_real_video") else "合成"
+            lines.append(
+                f"| {c.get('clip_id')} | {kind} | {c.get('nav_text', '-')} | {fmt_m(c.get('min_ade_1s_m'))} | "
+                f"{fmt_m(c.get('min_ade_3s_m'))} | {fmt_m(c.get('min_ade_5s_m'))} | {fmt_m(c.get('min_fde_5s_m'))} | "
+                f"{float(c.get('action_oob_rate', 0.0)) * 100:.1f}% | {float(c.get('total_wall_ms', 0.0)):.1f} | {cot_short} |"
+            )
         lines.append("")
 
     ppl = res.get("ppl")
@@ -979,6 +1151,7 @@ class EvalManager:
         self._store_dir = store_dir or DEFAULT_EVAL_STORE
         self._store_dir.mkdir(parents=True, exist_ok=True)
         self._golden_store = eval_suites.GoldenSetStore()
+        self._vla_store = vla_eval.VlaClipStore()
         self._lock = threading.Lock()
         self._runs: Dict[str, Dict[str, Any]] = {}
         self._active_run_id: Optional[str] = None
@@ -1018,19 +1191,51 @@ class EvalManager:
     def delete_golden_set(self, set_id: str) -> bool:
         return self._golden_store.delete_set(set_id)
 
+    def list_vla_clips(self) -> Dict[str, Any]:
+        ncore_list = self._vla_store.list_modelscope_ncore_clips()
+        return {
+            "local_clips": self._vla_store.list_local_clips(),
+            "modelscope_ncore": ncore_list,
+            "modelscope_nurec": ncore_list,
+            "modelscope_repo": vla_eval.MODELSCOPE_NCORE_REPO,
+            "download_status": self._vla_store.download_status(),
+            "clips_dir": str(self._vla_store.clips_dir),
+        }
+
+    def start_vla_download(
+        self, clip_id: str, t0_s: float = 4.0, nav_text: str = ""
+    ) -> Dict[str, Any]:
+        return self._vla_store.start_modelscope_download(clip_id, t0_s=t0_s, nav_text=nav_text)
+
+    def resolve_run_video(self, run_id: str, filename: str) -> Optional[Path]:
+        safe_run = re.sub(r"[^a-zA-Z0-9_-]", "", run_id)
+        safe_file = Path(filename).name
+        if not safe_run or not safe_file or not safe_file.endswith((".webp", ".webm")):
+            return None
+        vdir = (self._store_dir / f"{safe_run}_videos").resolve()
+        candidate = (vdir / safe_file).resolve()
+        if candidate.parent != vdir or not candidate.is_file():
+            return None
+        return candidate
+
     def get_presets(self) -> Dict[str, Any]:
         if self._evalscope_ready_cache is None:
             self._evalscope_ready_cache = _has_evalscope()
         model_info = getattr(self._daemon, "model_info", {}) or {}
+        avail_models = self._daemon.available_models()
         return {
-            "models": self._daemon.available_models(),
+            "models": avail_models,
+            "model_categories": {m: get_model_category(m) for m in avail_models},
             "active_model": self._daemon.model_alias,
+            "architecture": model_info.get("model", ""),
+            "supports_actions": bool(model_info.get("supports_actions", False)),
             "context_tier": model_info.get("context_tier", "low"),
             "max_context_tokens": int(model_info.get("max_context_tokens", 100000)),
             "presets": EVAL_PRESETS,
             "text_benchmarks": TEXT_BENCHMARKS,
             "vlm_benchmarks": VLM_BENCHMARKS,
             "golden_sets": self._golden_store.list_sets(),
+            "vla_local_clips": self._vla_store.list_local_clips(),
             "env": {
                 "evalscope_ready": self._evalscope_ready_cache,
                 "venv_dir": str(DEFAULT_VENV_DIR),
@@ -1091,6 +1296,9 @@ class EvalManager:
         if path.is_file():
             path.unlink()
             removed = True
+        vdir = self._store_dir / f"{run_id}_videos"
+        if vdir.is_dir():
+            shutil.rmtree(vdir, ignore_errors=True)
         return removed
 
     def cancel_run(self, run_id: str) -> bool:
@@ -1120,8 +1328,10 @@ class EvalManager:
         if ref_model == model_key:
             ref_model = ""
 
-        preset_key = str(payload.get("preset") or "quick").strip()
-        base_cfg = dict(EVAL_PRESETS.get(preset_key, EVAL_PRESETS["quick"]))
+        model_cat = get_model_category(model_key)
+        default_preset = "alpamayo_vla" if model_cat == "vla" else "quick"
+        preset_key = str(payload.get("preset") or default_preset).strip()
+        base_cfg = dict(EVAL_PRESETS.get(preset_key, EVAL_PRESETS[default_preset]))
         model_info = getattr(self._daemon, "model_info", {}) or {}
 
         def _parse_int_list(raw_val: Any, fallback: List[int], lo: int, hi: int) -> List[int]:
@@ -1194,6 +1404,39 @@ class EvalManager:
             "enable_vision_robust": bool(
                 payload.get("enable_vision_robust", base_cfg.get("enable_vision_robust", False))
             ),
+            "enable_vla_openloop": (
+                model_cat == "vla"
+                and bool(payload.get("enable_vla_openloop", base_cfg.get("enable_vla_openloop", False)))
+            ),
+            "vla_clip_ids": (
+                list(
+                    payload["vla_clip_ids"]
+                    if "vla_clip_ids" in payload and payload["vla_clip_ids"] is not None
+                    else base_cfg.get("vla_clip_ids", [])
+                )
+                if model_cat == "vla"
+                else []
+            ),
+            "vla_num_samples": max(
+                1, min(12, int(payload.get("vla_num_samples", base_cfg.get("vla_num_samples", 6))))
+            ),
+            "vla_diffusion_steps": max(
+                1,
+                min(50, int(payload.get("vla_diffusion_steps", base_cfg.get("vla_diffusion_steps", 10)))),
+            ),
+            "vla_temperature": max(
+                0.0, min(1.5, float(payload.get("vla_temperature", base_cfg.get("vla_temperature", 0.6))))
+            ),
+            "vla_top_p": max(
+                0.05, min(1.0, float(payload.get("vla_top_p", base_cfg.get("vla_top_p", 0.98))))
+            ),
+            "vla_max_cot_tokens": max(
+                16,
+                min(512, int(payload.get("vla_max_cot_tokens", base_cfg.get("vla_max_cot_tokens", 128)))),
+            ),
+            "vla_render_video": bool(
+                payload.get("vla_render_video", base_cfg.get("vla_render_video", True))
+            ),
             "golden_set_id": golden_set_id,
             "eval_enable_thinking": bool(
                 payload.get("eval_enable_thinking", base_cfg.get("eval_enable_thinking", True))
@@ -1252,6 +1495,7 @@ class EvalManager:
                     "perf_ladder": None,
                     "mechanism_ab": {},
                     "native_suites": [],
+                    "vla_openloop": None,
                     "benchmarks": [],
                     "overall": {},
                 },
@@ -1338,6 +1582,26 @@ class EvalManager:
                 self._active_daemon_req_id = None
         return "".join(chunks), done_event
 
+    def _run_daemon_predict_trajectory(self, run_id: str, command: Dict[str, Any]) -> Dict[str, Any]:
+        req_id = f"evalvla-{uuid.uuid4().hex[:10]}"
+        payload = dict(command)
+        payload["type"] = "predict_trajectory"
+        payload["id"] = req_id
+        done_event: Dict[str, Any] = {}
+        with self._lock:
+            self._active_daemon_req_id = req_id
+        try:
+            for ev in self._daemon.generate(req_id, payload):
+                etype = ev.get("type")
+                if etype == "trajectory_done":
+                    done_event = ev
+                elif etype == "error":
+                    raise RuntimeError(ev.get("message", "daemon predict_trajectory failed"))
+        finally:
+            with self._lock:
+                self._active_daemon_req_id = None
+        return done_event
+
     def _run_daemon_eval_logits(
         self,
         run_id: str,
@@ -1402,6 +1666,7 @@ class EvalManager:
                 + (1 if cfg.get("enable_tool_json") else 0)
                 + (1 if cfg.get("enable_multiturn") else 0)
                 + (1 if cfg.get("enable_vision_robust") else 0)
+                + (1 if cfg.get("enable_vla_openloop") else 0)
                 + (1 if cfg.get("golden_set_id") else 0)
                 + len(all_eval_datasets)
             )
@@ -1494,11 +1759,12 @@ class EvalManager:
                 max_ctx = int(model_info.get("max_context_tokens", 8192))
                 long_ctx = min(cfg["long_context_size"], max_ctx)
                 bucket = min(cfg["long_bucket_size"], long_ctx)
+                long_windows = 4 if long_ctx <= 4096 else 2
                 self._set_progress(
                     run_id,
                     "长上下文分桶 PPL",
                     _pct(),
-                    f"评估 {long_ctx}-token 长上下文位置稳定性 (桶宽 {bucket})...",
+                    f"评估 {long_ctx}-token 长上下文位置稳定性 ({long_windows} 窗, 桶宽 {bucket})...",
                 )
                 long_res = self._run_daemon_eval_logits(
                     run_id,
@@ -1507,7 +1773,7 @@ class EvalManager:
                         "text_file": str(corpus_path),
                         "context_size_tokens": long_ctx,
                         "stride_tokens": long_ctx,
-                        "max_windows": 1,
+                        "max_windows": long_windows,
                         "bucket_size_tokens": bucket,
                         "is_full_first_window": True,
                     },
@@ -1698,6 +1964,44 @@ class EvalManager:
                     )
                 else:
                     self._log(run_id, f"模型 {model_key} 不支持图像输入，跳过视觉边界鲁棒性测试。")
+                done_steps += 1
+
+            # 6.75 Alpamayo VLA Open-Loop Trajectory Evaluation.
+            if cfg.get("enable_vla_openloop"):
+                _check_cancel()
+                if model_info.get("supports_actions", False):
+                    self._set_progress(
+                        run_id,
+                        "VLA 自动驾驶轨迹评测",
+                        _pct(),
+                        f"运行开环 6 相机轨迹评测 (K={cfg['vla_num_samples']}, {cfg['vla_diffusion_steps']} 步扩散)...",
+                    )
+                    videos_dir = self._store_dir / f"{run_id}_videos"
+                    vla_res = vla_eval.run_vla_openloop_eval(
+                        predict_fn=lambda cmd: self._run_daemon_predict_trajectory(run_id, cmd),
+                        clip_store=self._vla_store,
+                        clip_ids=cfg.get("vla_clip_ids") or [],
+                        num_samples=cfg["vla_num_samples"],
+                        diffusion_steps=cfg["vla_diffusion_steps"],
+                        temperature=cfg["vla_temperature"],
+                        top_p=cfg["vla_top_p"],
+                        max_cot_tokens=cfg["vla_max_cot_tokens"],
+                        render_video=cfg["vla_render_video"],
+                        videos_dir=videos_dir,
+                        log_fn=lambda m: self._log(run_id, m),
+                        cancel_fn=_check_cancel,
+                        on_clip_done=lambda i, n: self._set_progress(
+                            run_id,
+                            "VLA 自动驾驶轨迹评测",
+                            _pct(i / max(1, n)),
+                            f"已完成 {i}/{n} 个驾驶场景...",
+                        ),
+                    )
+                    with self._lock:
+                        run["results"]["vla_openloop"] = vla_res
+                        self._persist_run(run)
+                else:
+                    self._log(run_id, f"模型 {model_key} 非 Alpamayo VLA 架构，跳过 VLA 轨迹评测。")
                 done_steps += 1
 
             # 6.8 Custom Golden Set regression.
@@ -2143,6 +2447,16 @@ def _run_worker_cli(argv: List[str]) -> int:
         "retries": 2,
         "extra_body": extra_body,
     }
+    dataset_args: Dict[str, Any] = {}
+    if args.dataset == "cmmmu":
+        # CMMMU's extractor counts occurrences of (A)-(D) and numbers across the full final reply;
+        # keep reasoning inside <think> and emit only the concise final answer to prevent false negatives.
+        dataset_args["cmmmu"] = {
+            "system_prompt": (
+                "请将推理和排除过程放在思考阶段，最终回答请只输出简洁的最终答案本身，不要在正文中重复其他错误选项字母或冗长中间步骤："
+                "选择题只输出正确选项字母（如 B 或 AC）；判断题只输出“对”或“错”；填空题只输出最终结果（数字不要加空格或千分位分隔符，如 16000）。"
+            )
+        }
     task_cfg = TaskConfig(
         model=args.model,
         model_id=args.model,
@@ -2150,6 +2464,7 @@ def _run_worker_cli(argv: List[str]) -> int:
         api_key="EMPTY",
         eval_type="openai_api",
         datasets=[args.dataset],
+        dataset_args=dataset_args,
         dataset_hub="modelscope",
         eval_batch_size=1,
         limit=args.limit,

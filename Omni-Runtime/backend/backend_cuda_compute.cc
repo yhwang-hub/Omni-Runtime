@@ -638,9 +638,11 @@ bool CudaBackend::CreateExecutionPlan(const ScalarType type,
                            "Prepared multirow linear operations require FP32 storage");
     const auto *const group = std::get_if<ParallelLinear>(&operation);
     if (group != nullptr) {
-      OMNI_RETURN_VAL_IF_LOG(!ValidateParallelLinear(type, kind(), *group) ||
-                                 group->projections.front().rows > 8,
-                             false, ERROR, "Prepared parallel projections exceed multirow limit");
+      OMNI_RETURN_VAL_IF_LOG(
+          !ValidateParallelLinear(type, kind(), *group) ||
+              (group->projections.front().rows > 8 && type != ScalarType::kFloat32 &&
+               type != ScalarType::kBFloat16),
+          false, ERROR, "Prepared parallel projections exceed multirow limit");
       if (group->projections.front().rows > 1) {
         for (const Linear &projection : group->projections) {
           expanded_operations.emplace_back(projection);

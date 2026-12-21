@@ -9,11 +9,19 @@ __global__ void MmaAttentionImpl(const T *const query, const T *const key, const
                                  const int32_t query_tokens, const int32_t query_heads,
                                  const int32_t kv_heads, const int32_t cached_tokens,
                                  const int32_t start_position, const int32_t head_dim,
-                                 const bool is_causal, T *const output) {
+                                 const bool is_causal, const int32_t *const cache_position,
+                                 T *const output) {
   static_assert(kStages == 1);
+  const int32_t position = cache_position != nullptr ? *cache_position : start_position;
+  const int32_t count = cache_position != nullptr ? position + query_tokens : cached_tokens;
+  const int64_t batch_index = static_cast<int64_t>(blockIdx.z);
+  const int64_t query_batch_stride =
+      static_cast<int64_t>(query_tokens) * query_heads * head_dim;
+  const int64_t kv_batch_stride = static_cast<int64_t>(count) * kv_heads * head_dim;
   RunTensorAttention<T, kDimensions, kKeys, kStages, SynchronousStaging, 0>(
-      query, key, value, query_tokens, query_heads, kv_heads, cached_tokens, start_position,
-      head_dim, is_causal, 0, output);
+      query + batch_index * query_batch_stride, key + batch_index * kv_batch_stride,
+      value + batch_index * kv_batch_stride, query_tokens, query_heads, kv_heads, count, position,
+      head_dim, is_causal, 0, output + batch_index * query_batch_stride);
 }
 
 template <typename T, int32_t kDimensions, int32_t kKeys, int32_t kIsGgml, int32_t kIsFp16KeyValue>

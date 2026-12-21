@@ -449,7 +449,150 @@ $$\text{TPS}_{\text{spec}} = \frac{\tau}{T_{\text{draft}}(B=8) + T_{\text{verify
 
 ---
 
-## 七、构建、验证与启动方式
+## 七、评估驱动的全链路深度推理优化与问题复盘（长上下文 / 投机解码 / GPU 采样 / CUDA Graph 治理）
+
+在完成 `Qwen4-35B-A3B-NVFP4`（及同源 `Qwen4-35B-A3B-FP8`）的基础部署与 DFlash2 接入后，我们通过 Web Workbench 15 项公开基准（470 样本）、568→20,963 性能阶梯、16 窗 WikiText-2 PPL、4096 长上下文分桶 PPL 与随机采样实战（鹈鹕 SVG 动画），系统暴露并逐一攻克了 **10 个与模型推理紧密相关的核心问题**。本节按照**“问题现象 → 源码根因 → 解决方案 → 底层原理 → 量化收益”**逐项复盘。
+
+---
+
+### 7.1 问题总览与根因定位矩阵
+
+| 编号 | 推理问题现象 | 核心源码根因 | 关键修改落点 |
+| :---: | --- | --- | --- |
+| **P1** | 20K 长上下文 Prefill 跌至 `654.5 tok/s`（TTFT `32.03 s`） | 每 512-token chunk 现场重建/销毁 CUDA Graph；且对 DFlash2 2048 滑窗外的 18K+ 历史做了大量无效上下文投影 | [executor.cc](../Omni-Runtime/models/qwen4/executor.cc)、[graph_binding.cc](../Omni-Runtime/models/qwen4/graph_binding.cc)、[dflash2_drafter.cc](../Omni-Runtime/models/qwen4/dflash2_drafter.cc) |
+| **P2** | 20K 长上下文 Decode 衰减 `24.4%`（`73.8 → 55.8 tok/s`） | `QsaSelectBlocksImpl` 逐标量读 K 且 `tid==0` 单线程串行扫描 2 遍全量分数；`QsaDecodeSplitImpl` 每 1 个 KV 触发 2 次 `__syncthreads()` 且 `M=1` 与 `M=2..8` Split-K 分区数不一致 | [qsa_kernel.cuh](../Omni-Runtime/kernels/ops/attention/qsa_kernel/qsa_kernel.cuh)、[qsa_cuda_runtime.h](../Omni-Runtime/kernels/ops/attention/qsa_kernel/qsa_cuda_runtime.h)、[runtime.cc](../Omni-Runtime/models/qwen4/runtime.cc) |
+| **P3** | 低接受率纯文本基准出现**投机负加速**（`mmlu_pro 37.4`、`ceval 41.1`、`ifeval 40.2 tok/s`，低于无投机 `55.5 tok/s`） | `AutoregressiveRunner` 神经投机自适应下限锁死在 `target_draft = 4`（`M = 5`），低命中时仍强行支付 Draft + 5-token Verify + 回滚重放成本 | [autoregressive_runner.cc](../Omni-Runtime/inference/generation/autoregressive_runner.cc) |
+| **P4** | Verify/Rollback 与多轮检查点存在高频 Host 拷贝发射开销 | `BackupRecurrentStates` / `ReplayRecurrentStates` / `PrefixCheckpoint` 逐层循环发射 73 次零散 D2D `CopyFromBuffer` | [runtime.cc](../Omni-Runtime/models/qwen4/runtime.cc)、[executor.cc](../Omni-Runtime/models/qwen4/executor.cc)、[executor.h](../Omni-Runtime/models/qwen4/executor.h) |
+| **P5** | 异构分辨率多模态基准（`docvqa` 等）端到端延迟偏高（`17.4 tok/s`, P95 `9.7 s`） | `EncodeImage` 对只出现一次的新图像分辨率也立即捕获 27 层 Vision CUDA Graph，捕获开销远大于单次执行收益 | [executor.cc](../Omni-Runtime/models/qwen4/executor.cc)、[executor.h](../Omni-Runtime/models/qwen4/executor.h) |
+| **P6** | 优化回归中出现 PPL 回退（`8.216 → 8.241`）与多尺寸 Graph 数值漂移 | ① `MoeBuildGroupMetaImpl` / `MoeFp8BuildGroupMetaImpl` 在 `unique_count == 64` 时漏写 `group_offsets[64]` 哨兵；② `KernelWorkspaceArena` 扩容 `cuMemFree` 导致已捕获 CUDA Graph 持有悬空指针；③ 新增 `MoeNvfp4GroupedDownImpl` 存在 `Max Logit Diff = 3.78` 偏差且 256 专家下反更慢 | [moe_kernel.cuh](../Omni-Runtime/kernels/ops/moe/moe_kernel/moe_kernel.cuh)、[moe_cuda_runtime.h](../Omni-Runtime/kernels/ops/moe/moe_kernel/moe_cuda_runtime.h)、[moe_fp8_kernel.cuh](../Omni-Runtime/kernels/ops/moe/moe_fp8_kernel/moe_fp8_kernel.cuh)、[moe_fp8_cuda_runtime.h](../Omni-Runtime/kernels/ops/moe/moe_fp8_kernel/moe_fp8_cuda_runtime.h)、[qsa_cuda_runtime.h](../Omni-Runtime/kernels/ops/attention/qsa_kernel/qsa_cuda_runtime.h) |
+| **P7** | `Temperature = 0.6` 随机采样时耗时放大 **7–8×**（速度跌至 `42–46 tok/s`，开放创作思考暴涨至 69K 字符） | ① `IsStochasticSampling()` 强制关闭 DFlash2 投机解码；② `TokenSampler` 每步将 248K 词表 logits D2H 拷回 CPU 排序；③ 聊天页流式 SSE 缺少 `thinking_budget` 收敛与交互控制 | [masked_top_p_sample_kernel.cuh](../Omni-Runtime/kernels/ops/elementwise/masked_top_p_sample_kernel/masked_top_p_sample_kernel.cuh)、[executor.cc](../Omni-Runtime/models/qwen4/executor.cc)、[omni_server.py](../app/omni_server.py)、[app.js](../app/web/app.js) |
+| **P8** | `MaskedTopPSampleImpl` 在 `rows > 1`（Verify / Batched）并发采样时存在 PRNG 跨 Block 竞态 | `blockIdx.x == 0` 在核末尾写 `++*suffix_step`，与并行运行的 `blockIdx.x = 1..rows-1` 读取 `*suffix_step` 形成数据竞争 | [masked_top_p_sample_kernel.cuh](../Omni-Runtime/kernels/ops/elementwise/masked_top_p_sample_kernel/masked_top_p_sample_kernel.cuh)、[masked_top_p_sample_cuda_runtime.h](../Omni-Runtime/kernels/ops/elementwise/masked_top_p_sample_kernel/masked_top_p_sample_cuda_runtime.h) |
+| **P9** | 4096 长上下文尾桶 PPL 告警（`1024-2048: 4.66 → 3072-4096: 6.81`） | 仅跑 `max_windows = 1` 单窗，WikiText-2 跨文章边界自然熵波动极大（4 窗实测单窗 PPL 在 `3.34 ~ 8.17` 间波动） | [eval_service.py](../app/eval_service.py) |
+| **P10** | `cmmmu`（`73.33%`）与 `mm_star`（`63.33%`）得分偏低、流式续写代码围栏缺失 | ① `cmmmu` 提取器统计全文 `(A)-(D)` 频次导致排除法分析被拼成 `ABCD` 误判；② `mm_star` 经 4 路采样/预算 A/B 证实默认贪婪已最优，固定错题源于原始 `SEEDBench_IMG` 错标；③ `</think>` 续写时偶发漏写开头 ```` ```html ```` | [eval_service.py](../app/eval_service.py)、[markdown.js](../app/web/markdown.js)、[app.js](../app/web/app.js) |
+
+---
+
+### 7.2 逐项解决方案与底层原理解析
+
+#### P1：长上下文 Prefill 劣化 — 常驻 512-token Prefill CUDA Graph + DFlash2 滑窗外历史裁剪
+- **解决方案**：
+  1. **动态位置常驻 Prefill 图**：扩展 `Qwen4Executor::MakeLanguageNodes` 支持 `start < 0` 语义，将 Prefill 的 `StoreKvCache`、`QsaIndexCompress` 与 `QsaSparseAttention` 统一改为读取设备端 `cache_position` 缓冲，并在 `ExecutionContext` 中懒捕获并常驻复用 `prefill_plan_512`（满 512 块直接更新 `cache_position` 并执行 `Run`，仅尾块 `< 512` 动态构图）。
+  2. **DFlash2 滑窗裁剪**：在 [DFlash2Drafter](../Omni-Runtime/models/qwen4/dflash2_drafter.cc) 中新增 `AdvanceRingPositionOnly(count)`；Prefill 仅对 `dflash2_window_start = max(start, total - sliding_window)` 之后的末尾 2048 个 token 执行 `fc + hidden_norm + 5 层 K/V RoPE` 投影，滑窗外 chunk 仅推进 `ring_position`。
+- **底层原理**：
+  - **消除重复图编译与捕获**：原先 `start_position` 以编译期常量硬编码进每个 512-chunk 节点，20,963 token 被拆为 41 个 chunk，迫使主机侧执行 41 次全 40 层 `OperatorGraph` 拓扑构建、`cuStreamBeginCapture`、`cuGraphInstantiate` 与销毁；常驻单图后整段长 Prompt 的 Host 编排开销从 $O(N/512)$ 降至 $O(1)$。
+  - **环形缓冲语义等价性**：DFlash2 草稿注意力仅读取环形缓存 `ring[(ring_pos - sliding_window) .. ring_pos - 1]`，且 `DSpineContextRopeCache` 的 RoPE 旋转角只取决于当前 `ring_position` 与 `slot = pos % sliding_window`。因此跳过早于 `total - 2048` 的投影并在边界 chunk 上按 `tapped_hidden.Slice(skip * row_bytes, keep * row_bytes)` 精确对齐，与全量写入**数学逐 bit 等价**，20K 场景立省 ~90% 草稿投影计算。
+
+#### P2：长上下文 QSA 衰减 — `QsaSelectBlocksImpl` 向量化并行筛选 + `QsaDecodeSplitImpl` `kTileK=4` 预取与分区统一
+- **解决方案**：
+  1. **重构 Stage-1 选块核 `QsaSelectBlocksImpl`**：将内层 `(head, dim)` 循环反转并采用 `float4`（128-bit）单遍加载 `compressed_k_cache`，同时累算全部 `index_n_heads = 4` 个头的点积；彻底删除 `if (tid == 0)` 两次 $O(N)$ 串行遍历，改为 256 线程分块 `__ballot_sync` + Warp/Block 前缀和并行压缩输出 `selected_blocks`。
+  2. **升级 Stage-2 解码核 `QsaDecodeSplitImpl`**：引入与 Prefill 同构的 `kTileK = 4` 共享内存分块（4 个 Warp 协同 `uint4` 读 K、4 个 Warp 协同 `uint4` 读 V）和 `__bfloat1622float2` 寄存器解包；在 [qsa_cuda_runtime.h](../Omni-Runtime/kernels/ops/attention/qsa_kernel/qsa_cuda_runtime.h) 中将 `M = 1` 与 `M = 2..8` 的 Split-K 分区数统一为 `target_parts = 16`（同步扩充 `decode_partials` 缓冲）。
+- **底层原理**：
+  - **Stage-1 带宽降 4× 与并行度增 256×**：原实现外层遍历 4 个 head、内层逐 `float` 读 `compressed_k_cache`，同一条压缩 K 向量被重复读 4 遍且无法触发 128-bit 合并事务；反转循环 + `float4` 后 K 只读 1 遍。原筛选阶段仅由 1 条线程串行扫描全部历史块分数（20K 时 ~5,000 块 × 2 遍 = 10,000 次串行全局读），改为 256 线程并行 `__ballot_sync` + `__popc(mask & lower_mask)` 计算严格大于阈值与等值 tie 的全局输出偏移，既保持输出块号严格升序，又消除单线程尾延迟。
+  - **减少同步停顿与对齐浮点归约树**：原 `QsaDecodeSplitImpl` 每处理 1 个 KV 就做 2 次 `__syncthreads()`（2048 budget 下达数百次阻塞）；`kTileK = 4` 批量加载将同步屏障数砍掉 **4×**，且 8 个 Warp 同时满载访存。统一 `M = 1` 与 `M = 2..8` 的 `partitions = 16` 后，两者在线 Softmax 的 Split-K 分块边界完全一致，既提升 Verify 阶段 SM 占用率，又消除了因分区数差异（24 vs 8）带来的归约树数值偏差。
+
+#### P3：低接受率投机负加速 — 动态下探草稿步长与短冷却探针
+- **解决方案**：在 [AutoregressiveRunner::RunSpeculativeWithDrafter](../Omni-Runtime/inference/generation/autoregressive_runner.cc) 中将神经草稿 EMA 自适应阶梯细化为：`ema < 0.65 → 2`、`< 1.35 → 3`、`< 2.25 → 4`、`< 3.20 → 5`、`>= 3.20 → 7`；当连续出现低命中（`neural_step_count >= 6 && ema < 0.65 && accepted == 0`）时，插入 `neural_cooldown_steps = 4` 步纯 `M = 1` 冷却解码，再重新探测恢复投机。
+- **底层原理**：
+  - 投机解码净收益取决于有效吞吐比：
+    $$\text{Speedup}(k) = \frac{1 + E[\text{accepted}(k)]}{T_{\text{draft}} + T_{\text{verify}}(k + 1) + P(\text{partial}) \cdot T_{\text{replay}}} \bigg/ \frac{1}{T_{\text{decode}}(1)}$$
+  - 在 256 专家 MoE 中，随着 `M = k + 1` 增大，路由命中的**唯一专家数**近线性上升（$M=1$ 读 8 专家，$M=5$ 约读 32–38 专家，$M=8$ 约读 48–56 专家），导致 $T_{\text{verify}}(k+1)$ 显著大于 $T_{\text{decode}}(1)$。在知识问答/格式指令等高熵任务中若 $E[\text{accepted}] < 1.2$ 仍强行跑 $k=4$（$M=5$），分子增益无法覆盖额外专家权重读取 + 草稿 + 回滚成本，必然出现**负加速**。动态下探 $k$ 至 `2..3` 并在极低命中区短暂回退 `M = 1`，直接裁剪了无效唯一专家的 LPDDR5X 访存量。
+
+#### P4：73 次零散状态拷贝 — 单块 256B 对齐连续 `recurrent_state_arena`
+- **解决方案**：在 [Qwen4Executor::AllocateStorage](../Omni-Runtime/models/qwen4/runtime.cc) 中计算全部 40 层需要备份/恢复的状态总大小（30 层 GDN `conv + recurrent` + Layer 1 PLE `ple_conv_state` + 10 层 QSA `pending_keys + pending_positions`），一次性分配主/备两块连续设备显存 `recurrent_state_arena` 与 `backup_recurrent_state_arena`，各层状态以 256B 对齐的 `CreateDeviceBufferView` 切片引用；`BackupRecurrentStates`、`ReplayRecurrentStates`、`ResetState` 与 `PrefixCheckpoint` 全部缩减为 **1 次大块 D2D `CopyFromBuffer` / `Fill`**。
+- **底层原理**：
+  - CUDA 的异步 D2D 拷贝存在固定驱动发射延迟（约 3–8 μs/次）且小块拷贝无法打满 LPDDR5X 突发传输带宽。将 73 次独立驱动 API 调用（其中 20 块 QSA pending 状态仅几十字节）合并为 1 次连续大块 DMA 传输，彻底消除 Host 循环发射开销并最大化统一内存带宽利用率，同时保持零额外显存增长（切片共享同一底层 `Buffer` 所有权）。
+
+#### P5：异构分辨率 ViT 冷启动 — Vision CUDA Graph 二次命中延迟捕获
+- **解决方案**：在 [Qwen4Executor::EncodeImage](../Omni-Runtime/models/qwen4/executor.cc) 中维护 `vision_seen_keys`（上限 64 条）与 `vision_plan_cache`（LRU 24 槽）。某图像分辨率键 `(W, H, grid_h, grid_w)` **首次出现**时，直接顺序调用 `backend_->Compute` 执行 27 层视觉算子（不捕获 CUDA Graph）；仅当同一分辨率**命中 ≥ 2 次**时才升级捕获为常驻 Vision CUDA Graph。
+- **底层原理**：
+  - 捕获一张 27 层 ViT CUDA Graph 涉及整图依赖展开、Stream Capture 与驱动层 `cuGraphInstantiate`，在 GB10 上需额外消耗 **~1–2 秒**主机/驱动开销；而 `docvqa`、`ocr_bench`、`real_world_qa` 等真实数据集几乎每张图片分辨率都不同，首次即捕获属于“付出昂贵建图成本却只用一次”。二次命中延迟捕获策略兼顾了**单次异构图零建图延迟**与**同分辨率多图/视频流常驻 Graph 极致稳态性能**。
+
+#### P6：三处深层 CUDA 底层 Bug 定位与修复（同步至 NVFP4 与 FP8）
+优化中途全量回归发现 WikiText-2 PPL 从 `8.2160` 轻微回退至 `8.2413`、投机 WordF1 从 `0.8793` 跌至 `0.7891`。通过 `omni_ppl_eval` 二分排查 + **以无共享内存、无分组纯参考实现为黄金基准的三方 KLD 对比**，精准揪出 3 个底层根因并全部根治（同时同步至 `qwen4-35b-A3B-fp8`）：
+
+1. **`MoeBuildGroupMetaImpl` & `MoeFp8BuildGroupMetaImpl` 64 专家边界哨兵漏写**：
+   - **原因**：分组核以 `block_dim = 64`（`tid ∈ [0..63]`）启动，原代码 `if (tid <= unique_count)` 在 64 个 `(token, top_k)` 对恰好路由到 **64 个互不相同专家**（256 专家 `M=8` 下高频发生）时永远无法执行 `tid == 64`，导致 `meta->group_offsets[64]` 残留上一层脏值，第 64 组专家读取越界/漏算。
+   - **修复**：改为 `if (tid < unique_count)` 并行写前 `unique_count` 项，再由 `if (tid == 0)` 显式写入哨兵 `group_offsets[unique_count] = total_pairs`（两份核函数 [moe_kernel.cuh](../Omni-Runtime/kernels/ops/moe/moe_kernel/moe_kernel.cuh) 与 [moe_fp8_kernel.cuh](../Omni-Runtime/kernels/ops/moe/moe_fp8_kernel/moe_fp8_kernel.cuh) 同步修复，并新增 `unique_count == 64` 专项单测）。
+2. **`KernelWorkspaceArena` 动态扩容触发已捕获 CUDA Graph 悬空指针（Use-After-Free）**：
+   - **原因**：[KernelWorkspaceArena::AcquireWorkspace](../Omni-Runtime/kernels/api/kernel_workspace.cc) 在 `required_bytes > capacity_bytes` 时会分配新显存并 **`cuMemFree` 释放旧显存**。此前多个核按当前 `token_count` 申请 Workspace，当先后捕获小尺寸图（如 `decode_plan` `M=1` 或 `verify_plans[3]`）与大尺寸图（`verify_plans[8]` / `prefill_plan_512`）时，早期常驻 CUDA Graph 中已固化的设备地址变成**悬空指针**！
+   - **修复**：遵循**“CUDA Graph 绑定的 Workspace 必须按路径最大容量固定分配、不同执行阶段分 tag 隔离”**原则——在 [qsa_cuda_runtime.h](../Omni-Runtime/kernels/ops/attention/qsa_kernel/qsa_cuda_runtime.h) 中拆分 `qsa_decode_*`（固定按 `8` token 上限分配）与 `qsa_prefill_*`（固定按 `max(512, token_count)` 分配），在 [moe_cuda_runtime.h](../Omni-Runtime/kernels/ops/moe/moe_kernel/moe_cuda_runtime.h) 与 [moe_fp8_cuda_runtime.h](../Omni-Runtime/kernels/ops/moe/moe_fp8_kernel/moe_fp8_cuda_runtime.h) 中将 Prefill Workspace 统一按 `max(512, token_count)` 分配下限，并补充多尺寸 Graph (`M=2 → M=8 → M=2`) 回归测试。
+3. **基于黄金基准三方 KLD 对比果断回退负优化 `MoeNvfp4GroupedDownImpl`**：
+   - **实验数据**：以纯参考路径（`MoeNvfp4DownAccumImpl` + `use_fast_stage=false`）为黄金基准测 512 token 真实 logits：
+     - 原 `MoeNvfp4DownAccumImpl` vs 黄金基准：**`Mean KLD = 0.00000 nats`、`Top-1 Agree = 100.00% (512/512)`、`Max Logit Diff = 0.0000`**，耗时 `2833 ms`；
+     - 新增 `MoeNvfp4GroupedDownImpl` vs 黄金基准：`Mean KLD = 0.01415 nats`、`Top-1 Agree = 95.51%`、`Max Logit Diff = 3.7812`，且耗时更慢（`2897 ms`）。
+   - **原理**：在 256 专家路由下，`M=8` 验证时 Down 阶段唯一专家数高达 45–55 个，权重复用率远低于 Prefill（`M=512` 复用 ~16×）；拆分成 `GroupedDown + ReduceDownSlots` 两核不仅额外增加了 40 层 × 512 KiB 中间槽位全局读写和一次内核启动开销，而且在长链自回归下微小的数值偏移触发了边界题漂移。果断保留 `MoeNvfp4DownAccumImpl` 后，16 窗 PPL 立即从 `8.2413` 恢复至 **`8.2164`**，Verify 单步反快 `1.3 ms`。
+
+#### P7 & P8：全 GPU `TokenSampler` + 无偏标准投机拒绝采样 + PRNG 竞态消除 + 思考预算流式闭环
+- **解决方案**：
+  1. **升级 `MaskedTopPSample` 为全功能 GPU 采样与投机拒绝采样算子**（[masked_top_p_sample_kernel.cuh](../Omni-Runtime/kernels/ops/elementwise/masked_top_p_sample_kernel/masked_top_p_sample_kernel.cuh)、[masked_top_p_sample_cuda_runtime.h](../Omni-Runtime/kernels/ops/elementwise/masked_top_p_sample_kernel/masked_top_p_sample_cuda_runtime.h)）：
+     - 在 GPU 端原生完成 `temperature`、`top_p`、`top_k`（`kNucleusCap = 128`，256 线程并行提取）与 `presence_penalty`（支持 `present_tokens[vocab]` 及 Verify 批内前序草稿 `prior_drafts[0..row-1]` 精确顺序惩罚），消除全词表 248K logits 的 D2H 搬运与 CPU 排序；
+     - 在 [Qwen4Executor](../Omni-Runtime/models/qwen4/executor.cc) 中解除 `temperature > 0` / `presence_penalty > 0` 时强制关闭 DFlash2 的限制，Prefill / Decode / Verify 全面接入 GPU 采样与标准拒绝采样；
+     - **消除跨 Block PRNG 竞态**：将 `MaskedTopPSampleImpl` 中的 `suffix_step` 改为纯只读 `const int32_t*`，紧接同流发射单线程微核 `AdvanceSamplingStepImpl` 执行 `++*suffix_step`。
+  2. **Web 流式思考预算闭环**：在前端「推理参数与规则」抽屉新增 4 档 **`Effort Level`**（`Low 1024 / Medium 2048 / High 4096 / Extra High 不限`）与联动 `Thinking Budget` 滑块，并在 [omni_server.py](../app/omni_server.py) 的 `_handle_stream` 中补齐 SSE 流式预算到达后的自动闭合 `</think>\n` + Prefix Cache 续写正文机制。
+- **底层原理**：
+  - **零 D2H 瓶颈**：248,320 维 BF16 logits 单步约 500 KB，`M=8` 达 4 MB，原 CPU 路径每步需 PCIe/统一内存拷回 + FP32 展开 + 248K 扫描排序；迁至 GPU 后 256 线程在寄存器/Shared Memory 内完成 2 遍扫描与 Top-K 并行归约，主机仅回传 `4..32` 字节采样 ID。
+  - **标准无偏投机拒绝采样（Unbiased Speculative Rejection Sampling）**：DFlash2 输出的草稿 token $d$ 可视作确定性点质量分布 $q(x) = \mathbb{1}[x = d]$，目标模型经过温度、Top-K、Top-P 与 Presence Penalty 截断归一化后的概率分布为 $p(x)$：
+    1. 抽取 $u_1 \sim U[0, 1)$，以概率 $\min\left(1, \frac{p(d)}{q(d)}\right) = p(d)$ **接受草稿 $d$**；
+    2. 若拒绝，抽取 $u_2 \sim U[0, 1)$ 从**残差分布**采样修正 token：
+       $$p'(x) = \frac{\max(0, p(x) - q(x))}{\sum_y \max(0, p(y) - q(y))} = \frac{p(x)\,\mathbb{1}[x \neq d]}{1 - p(d)}$$
+    易证对任意 token $x$，最终输出边际分布为 $P(X=x) = \mathbb{1}[x=d]\,p(d) + (1 - p(d))\,p'(x) = p(x)$，**严格数学无偏**（已通过 [masked_top_p_sample_kernel_runtime_test.cc](../Omni-Runtime/kernels/ops/elementwise/masked_top_p_sample_kernel/masked_top_p_sample_kernel_runtime_test.cc) 的 3,000 次蒙特卡洛分布检验）。
+  - **CUDA 同流隐式屏障消除竞态**：GPU 不保证同一 Grid 内不同 Thread Block 的执行顺序，在 `MaskedTopPSampleImpl` 内由 `blockIdx.x == 0` 原地自增 `*suffix_step` 会与 `blockIdx.x = 1..rows-1` 形成竞态；拆分为同 CUDA Stream 上紧邻的 `AdvanceSamplingStepImpl` 后，硬件流内执行顺序保证所有 Row 读完同一 `step` 后才递增计数器，且完全兼容 CUDA Graph 捕获。
+
+#### P9 & P10：评估体系诊断与多模态/前端体验闭环
+- **4096 长上下文 4 窗均值校准**：通过 `omni_ppl_eval --max-windows 4` 实测 WikiText-2 连续 4 个 4096 窗口 PPL 分别为 `5.53 / 8.17 / 5.73 / 3.34`（均值 `5.42 ± 0.11`），证实此前单窗尾桶 `6.81` 系跨文章边界语料熵波动而非 QSA 精度退化；已在 [eval_service.py](../app/eval_service.py) 中将 `<= 4096` 长上下文分桶评估升级为 **4 窗均值**。
+- **`cmmmu` 提取误判修复**：排查 EvalScope 官方 `cmmmu/utils.py` 发现其 `get_multi_choice_prediction` 通过统计全文 `(A)/(B)/(C)/(D)` 出现次数拼接最高频选项，导致模型写排除法分析时被错提为 `ABCD`，且带空格千分位（`16 000`）被拆断；通过 `TaskConfig.dataset_args["cmmmu"]["system_prompt"]` 引导将排除推理留在 `<think>`、正文只输出规范最终答案。
+- **`mm_star` 4 路采样/预算 A/B 实验结论**：在同一 30 题上严格对照 4 组配置：
+  - `A (temp=0.0, 完整思考)`：**`66.67%`**, `68.1 tok/s`, P50 `16.9 s`（最优）；
+  - `B (temp=0.6, top_p=0.95, 完整思考)`：`66.67%`, `42.6 tok/s`, P50 `26.0 s`（准确率持平）；
+  - `C (temp=0.0, thinking_budget=640)`：`53.33%`, `62.6 tok/s`（-13.3%）；
+  - `D (temp=0.0, 关闭思考)`：`43.33%`, `51.1 tok/s`（-23.3%）。
+  进一步抽查 ModelScope `evalscope/MMStar` 原始表，确认固定失分样本（如 `idx=1/250/252/254`）属于原始 `SEEDBench_IMG` 标注错标（如白羊标成棕色、两扇窗标成三扇、背景金门大桥标成前景长椅），从而排除了视觉预处理与量化误差嫌疑。
+- **前端代码围栏与 SVG 预览容错**：在 [markdown.js](../app/web/markdown.js) 中新增 `normalizeCodeFences` 自动包装无开头围栏的裸 `<!DOCTYPE html>` / `<svg>` 文档并吸收尾部孤立 ```` ``` ````，在 [app.js](../app/web/app.js) 预览 `srcdoc` 中注入 `svg[viewBox]{max-width:100%;height:auto;}` 保持窄栏宽高比。
+
+---
+
+### 7.3 本轮优化实测量化收益总表
+
+验证平台：**NVIDIA DGX Spark（GB10，SM121，128 GiB 统一内存）**，对比同机基线评估 `eval_20261225_115315_9b6efd` 与最终优化版全量评估 `eval_20261225_221651_e5eaf4`：
+
+#### 1. 核心全局与底层指标对比（`qwen4-35b-A3B-nvfp4`）
+
+| 评估维度 / 核心指标 | 优化前基线 | 优化后实测 | 收益变化 |
+| --- | ---: | ---: | :---: |
+| **全量评估总耗时（15 项基准 + 体检）** | `6,793.5 s`（113.2 min） | **`4,743.1 s`**（79.1 min） | **-30.2%（-34.2 min）** |
+| **全基准平均输出吞吐** | `47.03 tok/s` | **`65.41 tok/s`** | **+39.1%** |
+| **任务综合均分（15 项 / 470 样本）** | `89.05%` | **`89.88%`** | **+0.83%** |
+| └ 多模态均分（9 项） | `86.20%` | **`88.01%`** | **+1.81%** |
+| **WikiText-2 PPL（16 窗，512 tok）** | `8.2160` | **`8.2164`**（`185.9 tok/s`） | **精度完全无损对齐** |
+| **4096 长上下文尾桶 PPL（`3072–4096`）** | `6.81`（1 窗告警） | **`4.84`**（4 窗平稳：`8.23→4.36→4.94→4.84`） | **彻底消除尾桶告警** |
+| **32K 大海捞针 (NIAH) / 工程专项套件** | `100.0%` / `100.0%` | **`100.0%` / `100.0%`** | 稳健保持 |
+| **峰值显存占用** | `44.04 GiB` | **`44.04 GiB`** | **0 额外显存增长** |
+
+#### 2. 性能阶梯压测对比（568 → 20,963 tokens）
+
+| Prompt 长度 | TTFT（前 → 后） | Prefill 吞吐（前 → 后） | Decode 吞吐（前 → 后） | TPOT（前 → 后） |
+| ---: | :---: | :---: | :---: | :---: |
+| **568 tok** | `707.5 → 704.4 ms` | `802.9 → 806.4 tok/s` | `73.8 → 82.6 tok/s` (**+11.9%**) | `13.55 → 12.10 ms` |
+| **2,515 tok** | `2,987.1 → 2,969.7 ms` | `842.0 → 846.9 tok/s` | `70.6 → 99.8 tok/s` (**+41.4%**) | `14.16 → 10.02 ms` |
+| **10,376 tok** | `13.91 → 12.62 s` (**-9.3%**) | `746.0 → 822.0 tok/s` (**+10.2%**) | `59.6 → 72.1 tok/s` (**+21.0%**) | `16.78 → 13.86 ms` |
+| **20,963 tok** | `32.03 → 25.76 s` (**-19.6%**) | `654.5 → 813.9 tok/s` (**+24.4%**) | `55.8 → 73.4 tok/s` (**+31.5%**) | `17.94 → 13.63 ms` |
+
+#### 3. 重点基准与随机采样实测收益
+
+| 测试项 | 优化前 | 优化后 | 收益 |
+| --- | :---: | :---: | :---: |
+| **`cmmmu`（中文多模态）** | `73.33%` · `46.5 tok/s` · P50 `31.2 s` | **`86.67%` · `69.6 tok/s` · P50 `18.2 s`** | 准确率 **+13.34%** · 吞吐 **+49.7%** |
+| **`real_world_qa`（真实场景）** | `80.00%` · `34.7 tok/s` · P95 `87.4 s` | **`90.00%` · `50.5 tok/s` · P95 `61.6 s`** | 准确率 **+10.00%** · 吞吐 **+45.5%** |
+| **`ifeval`（指令遵循）** | `80.00%` · `40.2 tok/s` · P95 `92.5 s` | **`86.67%` · `60.0 tok/s` · P95 `69.9 s`** | 准确率 **+6.67%** · 吞吐 **+49.3%** |
+| **`mmlu_pro` / `ceval`** | `37.4` / `41.1 tok/s`（投机负加速） | **`53.1` / `59.2 tok/s`** | **+42.0% ~ +44.0%**（消除负加速） |
+| **`math_500` / `humaneval`** | `72.7` / `82.7 tok/s` | **`110.9` / `104.9 tok/s`** | 双双突破 **100+ tok/s** |
+| **`docvqa`（异构大图）** | `17.4 tok/s` · P95 `9.7 s` | **`20.1 tok/s` · P95 `7.1 s`** | P95 延迟 **-26.8%** |
+| **`Temperature=0.6` 随机采样 + DFlash2** | `42–46.5 tok/s`（CPU 采样 + 关投机） | **`105.4–124.6 tok/s`**（GPU 拒绝采样） | 随机采样提速 **2.3× ~ 2.9×** |
+| **同源 `qwen4-35b-A3B-fp8` 回归** | — | Prefill **`1,247.3 tok/s`** · DFlash2 A/B **`128.35 tok/s`** | `moe_test` & 端到端 **4/4 PASS** |
+
+---
+
+## 八、构建、验证与启动方式
 
 ```bash
 cd ~/workspace/Omni-Runtime

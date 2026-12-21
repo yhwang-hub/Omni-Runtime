@@ -33,7 +33,7 @@ while (($# > 0)); do
       shift
       ;;
     -h | --help)
-      echo "Usage: ./script/run_chat.sh [--model qwen3-vl-8b|qwen3.8-27b-nvfp4|qwen3.8-27b-fp8|qwen4-35b-A3B-nvfp4|qwen4-35b-A3B-fp8] [--context-tier low|medium|high] [--host 127.0.0.1] [--port 8080] [--cli]"
+      echo "Usage: ./script/run_chat.sh [--model qwen3-vl-8b|qwen3.8-27b-nvfp4|qwen3.8-27b-fp8|qwen4-35b-A3B-nvfp4|qwen4-35b-A3B-fp8|alpamayo2-edge] [--context-tier low|medium|high] [--host 127.0.0.1] [--port 8080] [--cli]"
       exit 0
       ;;
     *)
@@ -62,6 +62,9 @@ case "${model_key}" in
     ;;
   qwen4-35b-A3B-fp8)
     conf_path="${PROJECT_ROOT}/Omni-Runtime/inference/conf/qwen4-35b-A3B-fp8.conf"
+    ;;
+  alpamayo2-edge)
+    conf_path="${PROJECT_ROOT}/Omni-Runtime/inference/conf/alpamayo2_edge.conf"
     ;;
   *)
     echo "Unsupported model: ${model_key}" >&2

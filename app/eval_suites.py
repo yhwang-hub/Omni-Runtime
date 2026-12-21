@@ -887,7 +887,7 @@ _DEFAULT_GOLDEN_CASES: List[Dict[str, Any]] = [
 _PELICAN_GOLDEN_CASES: List[Dict[str, Any]] = [
     {
         "id": "pelican_bicycle_svg_2d",
-        "prompt": "创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画，你不需要任何测试创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画，你不需要任何测试。",
+        "prompt": "创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画，你不需要任何测试创建一个HTML，你不需要任何测试。",
         "expected_contains": ["<svg", "</svg>"],
         "expected_not_contains": [],
         "expected_regex": r"(@keyframes|<animate|requestAnimationFrame)",

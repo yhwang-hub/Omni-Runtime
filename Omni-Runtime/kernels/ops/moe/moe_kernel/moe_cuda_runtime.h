@@ -129,7 +129,10 @@ template <typename T> struct CudaOperator<T, backend::MoeNvfp4Ffn> final {
     const bool use_prefill_grouped = args.token_count > 8 && args.expert_count <= 512 &&
                                      args.token_count * args.top_k <= 8192;
     if (use_prefill_grouped) {
-      const size_t required_accum_bytes = io_count * sizeof(float);
+      const uint64_t alloc_io_count =
+          static_cast<uint64_t>(std::max(512, args.token_count)) *
+          static_cast<uint64_t>(args.hidden_size);
+      const size_t required_accum_bytes = alloc_io_count * sizeof(float);
       backend::DeviceView prefill_meta;
       backend::DeviceView prefill_accum;
       auto &arena = api::KernelWorkspaceArena::DefaultCudaArena();

@@ -120,8 +120,10 @@ public:
       backend::DeviceView prefill_meta;
       backend::DeviceView prefill_accum;
       auto &arena = api::KernelWorkspaceArena::DefaultCudaArena();
+      const uint64_t alloc_tokens = static_cast<uint64_t>(std::max(512, args.token_count));
+      const uint64_t alloc_io_count = alloc_tokens * static_cast<uint64_t>(args.hidden_size);
       if (arena.AcquireWorkspace("moe_fp8_prefill_meta", 71680U, &prefill_meta) &&
-          arena.AcquireWorkspace("moe_fp8_accum", io_count * sizeof(float), &prefill_accum)) {
+          arena.AcquireWorkspace("moe_fp8_accum", alloc_io_count * sizeof(float), &prefill_accum)) {
         const int32_t total_pairs = args.token_count * args.top_k;
         const uint32_t pair_blocks = static_cast<uint32_t>((total_pairs + 255) / 256);
         const uint32_t out_blocks = static_cast<uint32_t>(
@@ -168,12 +170,13 @@ public:
 
         const bool use_tensor_mma = args.token_count >= 64 && CudaKernelRuntime::HasTensorMma();
         if (use_tensor_mma) {
-          const size_t act_fp8_bytes = io_count * sizeof(uint8_t);
+          const uint64_t alloc_pairs = alloc_tokens * static_cast<uint64_t>(args.top_k);
+          const size_t act_fp8_bytes = alloc_io_count * sizeof(uint8_t);
           const size_t act_scale_bytes =
-              static_cast<size_t>(args.token_count) * (args.hidden_size / 128) * sizeof(float);
+              static_cast<size_t>(alloc_tokens) * (args.hidden_size / 128) * sizeof(float);
           const size_t inter_fp8_bytes =
-              static_cast<size_t>(total_pairs) * args.intermediate_size * sizeof(uint8_t);
-          const size_t inter_scale_bytes = static_cast<size_t>(total_pairs) *
+              static_cast<size_t>(alloc_pairs) * args.intermediate_size * sizeof(uint8_t);
+          const size_t inter_scale_bytes = static_cast<size_t>(alloc_pairs) *
                                            (args.intermediate_size / 128) * sizeof(float);
           backend::DeviceView act_fp8;
           backend::DeviceView act_scales;

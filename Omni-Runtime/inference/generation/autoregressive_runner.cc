@@ -150,6 +150,7 @@ bool AutoregressiveRunner::RunSpeculativeWithDrafter(
   bool has_natural_stop = false;
   double ema_neural_accepted = 3.5;
   int32_t neural_step_count = 0;
+  int32_t neural_cooldown_steps = 0;
   while (static_cast<int32_t>(result->generated_token_ids.size()) < request.max_new_tokens) {
     bool should_stop = false;
     OMNI_RETURN_VAL_IF(!EmitToken(current_token, vocabulary_size, end_of_sequence_id,
@@ -179,13 +180,20 @@ bool AutoregressiveRunner::RunSpeculativeWithDrafter(
       if (draft_step) {
         if (match_length >= 8 && !drafts.empty()) {
           is_copy_draft = true;
+        } else if (neural_cooldown_steps > 0) {
+          drafts.clear();
+          --neural_cooldown_steps;
         } else {
           drafts.clear();
           int32_t target_draft = max_draft;
           if (neural_step_count >= 4) {
-            if (ema_neural_accepted < 1.2) {
+            if (ema_neural_accepted < 0.65) {
+              target_draft = std::min(max_draft, 2);
+            } else if (ema_neural_accepted < 1.35) {
+              target_draft = std::min(max_draft, 3);
+            } else if (ema_neural_accepted < 2.25) {
               target_draft = std::min(max_draft, 4);
-            } else if (ema_neural_accepted < 2.2) {
+            } else if (ema_neural_accepted < 3.20) {
               target_draft = std::min(max_draft, 5);
             }
           }
@@ -235,6 +243,11 @@ bool AutoregressiveRunner::RunSpeculativeWithDrafter(
     } else if (draft_step) {
       ema_neural_accepted = 0.75 * ema_neural_accepted + 0.25 * static_cast<double>(accepted);
       ++neural_step_count;
+      if (neural_step_count >= 6 && ema_neural_accepted < 0.65 && accepted == 0) {
+        neural_cooldown_steps = 4;
+      } else if (accepted >= 2) {
+        neural_cooldown_steps = 0;
+      }
     }
     result->decode_time_ms += draft_ms + elapsed_ms;
     result->speculative_draft_count += draft_count;

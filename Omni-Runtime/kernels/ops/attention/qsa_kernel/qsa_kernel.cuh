@@ -203,20 +203,56 @@ __global__ __launch_bounds__(256) void QsaSelectBlocksImpl(
   const float idx_scale = rsqrtf(static_cast<float>(index_head_dim));
   float local_min = 1.0e30f;
   float local_max = -1.0e30f;
-  for (int32_t b = sink_blocks + tid; b < local_begin; b += 256) {
-    const uint64_t k_base = static_cast<uint64_t>(b) * static_cast<uint64_t>(index_head_dim);
-    float total_score = 0.0f;
-    for (int32_t h = 0; h < index_n_heads; ++h) {
-      const float *const qh = q_idx_smem + h * index_head_dim;
-      float dot = 0.0f;
-      for (int32_t d = 0; d < index_head_dim; ++d) {
-        dot = fmaf(qh[d], compressed_k_cache[k_base + static_cast<uint64_t>(d)], dot);
+  const bool use_vec4_k =
+      (index_head_dim & 3) == 0 && index_n_heads <= 8 &&
+      (reinterpret_cast<uintptr_t>(compressed_k_cache) & 15U) == 0U;
+  if (use_vec4_k) {
+    const int32_t dim4 = index_head_dim >> 2;
+    const float4 *const q_smem4 = reinterpret_cast<const float4 *>(q_idx_smem);
+    for (int32_t b = sink_blocks + tid; b < local_begin; b += 256) {
+      const float4 *const k_vec4 = reinterpret_cast<const float4 *>(
+          compressed_k_cache + static_cast<uint64_t>(b) * static_cast<uint64_t>(index_head_dim));
+      float dots[8] = {};
+      for (int32_t d4 = 0; d4 < dim4; ++d4) {
+        const float4 kv = k_vec4[d4];
+#pragma unroll
+        for (int32_t h = 0; h < 8; ++h) {
+          if (h < index_n_heads) {
+            const float4 qv = q_smem4[h * dim4 + d4];
+            dots[h] = fmaf(qv.x, kv.x, dots[h]);
+            dots[h] = fmaf(qv.y, kv.y, dots[h]);
+            dots[h] = fmaf(qv.z, kv.z, dots[h]);
+            dots[h] = fmaf(qv.w, kv.w, dots[h]);
+          }
+        }
       }
-      total_score += fmaxf(0.0f, dot * idx_scale);
+      float total_score = 0.0f;
+#pragma unroll
+      for (int32_t h = 0; h < 8; ++h) {
+        if (h < index_n_heads) {
+          total_score += fmaxf(0.0f, dots[h] * idx_scale);
+        }
+      }
+      scores[b] = total_score;
+      local_min = fminf(local_min, total_score);
+      local_max = fmaxf(local_max, total_score);
     }
-    scores[b] = total_score;
-    local_min = fminf(local_min, total_score);
-    local_max = fmaxf(local_max, total_score);
+  } else {
+    for (int32_t b = sink_blocks + tid; b < local_begin; b += 256) {
+      const uint64_t k_base = static_cast<uint64_t>(b) * static_cast<uint64_t>(index_head_dim);
+      float total_score = 0.0f;
+      for (int32_t h = 0; h < index_n_heads; ++h) {
+        const float *const qh = q_idx_smem + h * index_head_dim;
+        float dot = 0.0f;
+        for (int32_t d = 0; d < index_head_dim; ++d) {
+          dot = fmaf(qh[d], compressed_k_cache[k_base + static_cast<uint64_t>(d)], dot);
+        }
+        total_score += fmaxf(0.0f, dot * idx_scale);
+      }
+      scores[b] = total_score;
+      local_min = fminf(local_min, total_score);
+      local_max = fmaxf(local_max, total_score);
+    }
   }
 
   const int32_t lane = tid & 31;
@@ -276,42 +312,111 @@ __global__ __launch_bounds__(256) void QsaSelectBlocksImpl(
     }
   }
 
+  int32_t *const out_blocks =
+      selected_blocks + static_cast<uint64_t>(q_idx) * static_cast<uint64_t>(max_selected_blocks);
+  for (int32_t b = tid; b < sink_blocks; b += 256) {
+    out_blocks[b] = b;
+  }
+
+  __shared__ int32_t s_ties_used;
+  __shared__ int32_t s_picked;
   if (tid == 0) {
+    s_ties_used = 0;
+    s_picked = 0;
+  }
+  __syncthreads();
+
+  if (topk_hist > 0 && hist_count > 0) {
     const float threshold = lo;
-    int32_t *const out_blocks =
-        selected_blocks + static_cast<uint64_t>(q_idx) * static_cast<uint64_t>(max_selected_blocks);
-    int32_t out_idx = 0;
-    for (int32_t b = 0; b < sink_blocks; ++b) {
-      out_blocks[out_idx] = b;
-      ++out_idx;
-    }
-    if (topk_hist > 0) {
-      int32_t strict_count = 0;
-      for (int32_t b = sink_blocks; b < local_begin; ++b) {
-        if (scores[b] > threshold) {
-          ++strict_count;
-        }
-      }
-      int32_t tie_budget = max(0, topk_hist - strict_count);
-      int32_t picked = 0;
-      for (int32_t b = sink_blocks; b < local_begin && picked < topk_hist; ++b) {
-        if (scores[b] > threshold) {
-          out_blocks[out_idx] = b;
-          ++out_idx;
-          ++picked;
-        } else if (scores[b] == threshold && tie_budget > 0) {
-          out_blocks[out_idx] = b;
-          ++out_idx;
-          ++picked;
-          --tie_budget;
-        }
+    int32_t strict_cnt = 0;
+    for (int32_t b = sink_blocks + tid; b < local_begin; b += 256) {
+      if (scores[b] > threshold) {
+        ++strict_cnt;
       }
     }
-    for (int32_t b = local_begin; b < num_comp_blocks; ++b) {
-      out_blocks[out_idx] = b;
-      ++out_idx;
+    for (int32_t off = 16; off > 0; off >>= 1) {
+      strict_cnt += __shfl_xor_sync(0xFFFFFFFFU, strict_cnt, off);
     }
-    selected_counts[q_idx] = out_idx;
+    if (lane == 0) {
+      count_smem[warp] = strict_cnt;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      int32_t total_strict = 0;
+      for (int32_t w = 0; w < 8; ++w) {
+        total_strict += count_smem[w];
+      }
+      count_smem[0] = max(0, topk_hist - total_strict);
+    }
+    __syncthreads();
+    const int32_t tie_budget = count_smem[0];
+    const uint32_t lower_mask = (1U << lane) - 1U;
+
+    for (int32_t base = sink_blocks; base < local_begin; base += 256) {
+      if (s_picked >= topk_hist) {
+        break;
+      }
+      const int32_t b = base + tid;
+      const bool valid = b < local_begin;
+      const float sc = valid ? scores[b] : -1.0e30f;
+      const bool is_strict = valid && (sc > threshold);
+      const bool is_tie = valid && (sc == threshold);
+
+      const uint32_t tie_mask = __ballot_sync(0xFFFFFFFFU, is_tie);
+      const int32_t tie_in_warp = __popc(tie_mask & lower_mask);
+      __syncthreads();
+      if (lane == 0) {
+        count_smem[warp] = __popc(tie_mask);
+      }
+      __syncthreads();
+      int32_t tie_warp_off = 0;
+      int32_t chunk_ties = 0;
+#pragma unroll
+      for (int32_t w = 0; w < 8; ++w) {
+        if (w < warp) {
+          tie_warp_off += count_smem[w];
+        }
+        chunk_ties += count_smem[w];
+      }
+      const int32_t tie_global_rank = s_ties_used + tie_warp_off + tie_in_warp;
+      const bool picked = is_strict || (is_tie && tie_global_rank < tie_budget);
+
+      const uint32_t pick_mask = __ballot_sync(0xFFFFFFFFU, picked);
+      const int32_t pick_in_warp = __popc(pick_mask & lower_mask);
+      __syncthreads();
+      if (lane == 0) {
+        count_smem[warp] = __popc(pick_mask);
+      }
+      __syncthreads();
+      int32_t pick_warp_off = 0;
+      int32_t chunk_picks = 0;
+#pragma unroll
+      for (int32_t w = 0; w < 8; ++w) {
+        if (w < warp) {
+          pick_warp_off += count_smem[w];
+        }
+        chunk_picks += count_smem[w];
+      }
+      const int32_t out_rank = s_picked + pick_warp_off + pick_in_warp;
+      if (picked && out_rank < topk_hist) {
+        out_blocks[sink_blocks + out_rank] = b;
+      }
+      __syncthreads();
+      if (tid == 0) {
+        s_ties_used += chunk_ties;
+        s_picked = min(topk_hist, s_picked + chunk_picks);
+      }
+      __syncthreads();
+    }
+  }
+
+  const int32_t local_out_base = sink_blocks + s_picked;
+  const int32_t local_cnt = num_comp_blocks - local_begin;
+  for (int32_t i = tid; i < local_cnt; i += 256) {
+    out_blocks[local_out_base + i] = local_begin + i;
+  }
+  if (tid == 0) {
+    selected_counts[q_idx] = local_out_base + local_cnt;
   }
 }
 
@@ -638,13 +743,29 @@ __global__ __launch_bounds__(256) void QsaDecodeSplitImpl(
   }
 
   constexpr int32_t kHeadDim = 256;
+  constexpr int32_t kTileK = 4;
   constexpr float kScale = 0.0625f;  // rsqrtf(256.0f)
   float q_reg[8];
   float o_reg[8] = {};
   const uint64_t q_offset =
       (static_cast<uint64_t>(q_idx) * query_head_count + static_cast<uint64_t>(q_head)) * kHeadDim +
       lane * 8;
-  if constexpr (sizeof(T) == 2U) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    const uint4 q_vec = *reinterpret_cast<const uint4 *>(query + q_offset);
+    const __nv_bfloat162 *const q2 = reinterpret_cast<const __nv_bfloat162 *>(&q_vec);
+    const float2 f0 = __bfloat1622float2(q2[0]);
+    const float2 f1 = __bfloat1622float2(q2[1]);
+    const float2 f2 = __bfloat1622float2(q2[2]);
+    const float2 f3 = __bfloat1622float2(q2[3]);
+    q_reg[0] = f0.x * kScale;
+    q_reg[1] = f0.y * kScale;
+    q_reg[2] = f1.x * kScale;
+    q_reg[3] = f1.y * kScale;
+    q_reg[4] = f2.x * kScale;
+    q_reg[5] = f2.y * kScale;
+    q_reg[6] = f3.x * kScale;
+    q_reg[7] = f3.y * kScale;
+  } else if constexpr (sizeof(T) == 2U) {
     const uint4 q_vec = *reinterpret_cast<const uint4 *>(query + q_offset);
     const T *const q_vals = reinterpret_cast<const T *>(&q_vec);
 #pragma unroll
@@ -658,69 +779,125 @@ __global__ __launch_bounds__(256) void QsaDecodeSplitImpl(
     }
   }
 
-  __shared__ float k_smem[kHeadDim];
-  __shared__ float v_smem[kHeadDim];
+  __shared__ uint4 k_tile[kTileK][32];
+  __shared__ uint4 v_tile[kTileK][32];
   const int32_t kv_stride = key_value_head_count * kHeadDim;
   float max_score = -1.0e38f;
   float sum_exp = 0.0f;
 
-  for (int32_t logical_idx = part_begin; logical_idx < part_end; ++logical_idx) {
-    const int32_t k_pos = QsaMapLogicalKeyPos(logical_idx, selected_block_count, compress_ratio,
-                                              tail_base, dense_k_start, selected_blocks);
-    const uint64_t kv_base =
-        static_cast<uint64_t>(k_pos) * kv_stride + static_cast<uint64_t>(kv_head) * kHeadDim;
-    if (sub_head == 0) {
-      if constexpr (sizeof(T) == 2U) {
-        const uint4 k_vec = *reinterpret_cast<const uint4 *>(key_cache + kv_base + lane * 8);
+  for (int32_t tile_begin = part_begin; tile_begin < part_end; tile_begin += kTileK) {
+    const int32_t tile_count = min(kTileK, part_end - tile_begin);
+    if constexpr (sizeof(T) == 2U) {
+      if (group_size >= 8) {
+        const int32_t t_idx = sub_head & 3;
+        if (t_idx < tile_count) {
+          const int32_t k_pos = QsaMapLogicalKeyPos(tile_begin + t_idx, selected_block_count,
+                                                    compress_ratio, tail_base, dense_k_start,
+                                                    selected_blocks);
+          const uint64_t kv_base = static_cast<uint64_t>(k_pos) * kv_stride +
+                                   static_cast<uint64_t>(kv_head) * kHeadDim + lane * 8;
+          if (sub_head < 4) {
+            k_tile[t_idx][lane] = *reinterpret_cast<const uint4 *>(key_cache + kv_base);
+          } else {
+            v_tile[t_idx][lane] = *reinterpret_cast<const uint4 *>(value_cache + kv_base);
+          }
+        }
+      } else {
+        for (int32_t t_idx = sub_head; t_idx < tile_count; t_idx += group_size) {
+          const int32_t k_pos = QsaMapLogicalKeyPos(tile_begin + t_idx, selected_block_count,
+                                                    compress_ratio, tail_base, dense_k_start,
+                                                    selected_blocks);
+          const uint64_t kv_base = static_cast<uint64_t>(k_pos) * kv_stride +
+                                   static_cast<uint64_t>(kv_head) * kHeadDim + lane * 8;
+          k_tile[t_idx][lane] = *reinterpret_cast<const uint4 *>(key_cache + kv_base);
+          v_tile[t_idx][lane] = *reinterpret_cast<const uint4 *>(value_cache + kv_base);
+        }
+      }
+      __syncthreads();
+    }
+
+    for (int32_t t_idx = 0; t_idx < tile_count; ++t_idx) {
+      float dot = 0.0f;
+      if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        const uint4 k_vec = k_tile[t_idx][lane];
+        const __nv_bfloat162 *const k2 = reinterpret_cast<const __nv_bfloat162 *>(&k_vec);
+        const float2 kf0 = __bfloat1622float2(k2[0]);
+        const float2 kf1 = __bfloat1622float2(k2[1]);
+        const float2 kf2 = __bfloat1622float2(k2[2]);
+        const float2 kf3 = __bfloat1622float2(k2[3]);
+        dot = fmaf(q_reg[0], kf0.x, dot);
+        dot = fmaf(q_reg[1], kf0.y, dot);
+        dot = fmaf(q_reg[2], kf1.x, dot);
+        dot = fmaf(q_reg[3], kf1.y, dot);
+        dot = fmaf(q_reg[4], kf2.x, dot);
+        dot = fmaf(q_reg[5], kf2.y, dot);
+        dot = fmaf(q_reg[6], kf3.x, dot);
+        dot = fmaf(q_reg[7], kf3.y, dot);
+      } else if constexpr (sizeof(T) == 2U) {
+        const uint4 k_vec = k_tile[t_idx][lane];
         const T *const k_vals = reinterpret_cast<const T *>(&k_vec);
 #pragma unroll
         for (int32_t i = 0; i < 8; ++i) {
-          k_smem[lane * 8 + i] = ToFloat(k_vals[i]);
+          dot = fmaf(q_reg[i], ToFloat(k_vals[i]), dot);
         }
       } else {
+        const int32_t k_pos = QsaMapLogicalKeyPos(tile_begin + t_idx, selected_block_count,
+                                                  compress_ratio, tail_base, dense_k_start,
+                                                  selected_blocks);
+        const uint64_t kv_base = static_cast<uint64_t>(k_pos) * kv_stride +
+                                 static_cast<uint64_t>(kv_head) * kHeadDim + lane * 8;
 #pragma unroll
         for (int32_t i = 0; i < 8; ++i) {
-          k_smem[lane * 8 + i] = ToFloat(key_cache[kv_base + lane * 8 + i]);
+          dot = fmaf(q_reg[i], ToFloat(key_cache[kv_base + i]), dot);
         }
       }
-    }
-    if (sub_head == (group_size > 1 ? 1 : 0)) {
-      if constexpr (sizeof(T) == 2U) {
-        const uint4 v_vec = *reinterpret_cast<const uint4 *>(value_cache + kv_base + lane * 8);
+#pragma unroll
+      for (int32_t offset = 16; offset > 0; offset >>= 1) {
+        dot += __shfl_xor_sync(0xFFFFFFFFU, dot, offset);
+      }
+
+      const float next_max = fmaxf(max_score, dot);
+      const float alpha = __expf(max_score - next_max);
+      const float prob = __expf(dot - next_max);
+      if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        const uint4 v_vec = v_tile[t_idx][lane];
+        const __nv_bfloat162 *const v2 = reinterpret_cast<const __nv_bfloat162 *>(&v_vec);
+        const float2 vf0 = __bfloat1622float2(v2[0]);
+        const float2 vf1 = __bfloat1622float2(v2[1]);
+        const float2 vf2 = __bfloat1622float2(v2[2]);
+        const float2 vf3 = __bfloat1622float2(v2[3]);
+        o_reg[0] = fmaf(prob, vf0.x, o_reg[0] * alpha);
+        o_reg[1] = fmaf(prob, vf0.y, o_reg[1] * alpha);
+        o_reg[2] = fmaf(prob, vf1.x, o_reg[2] * alpha);
+        o_reg[3] = fmaf(prob, vf1.y, o_reg[3] * alpha);
+        o_reg[4] = fmaf(prob, vf2.x, o_reg[4] * alpha);
+        o_reg[5] = fmaf(prob, vf2.y, o_reg[5] * alpha);
+        o_reg[6] = fmaf(prob, vf3.x, o_reg[6] * alpha);
+        o_reg[7] = fmaf(prob, vf3.y, o_reg[7] * alpha);
+      } else if constexpr (sizeof(T) == 2U) {
+        const uint4 v_vec = v_tile[t_idx][lane];
         const T *const v_vals = reinterpret_cast<const T *>(&v_vec);
 #pragma unroll
         for (int32_t i = 0; i < 8; ++i) {
-          v_smem[lane * 8 + i] = ToFloat(v_vals[i]);
+          o_reg[i] = fmaf(prob, ToFloat(v_vals[i]), o_reg[i] * alpha);
         }
       } else {
+        const int32_t k_pos = QsaMapLogicalKeyPos(tile_begin + t_idx, selected_block_count,
+                                                  compress_ratio, tail_base, dense_k_start,
+                                                  selected_blocks);
+        const uint64_t kv_base = static_cast<uint64_t>(k_pos) * kv_stride +
+                                 static_cast<uint64_t>(kv_head) * kHeadDim + lane * 8;
 #pragma unroll
         for (int32_t i = 0; i < 8; ++i) {
-          v_smem[lane * 8 + i] = ToFloat(value_cache[kv_base + lane * 8 + i]);
+          o_reg[i] = fmaf(prob, ToFloat(value_cache[kv_base + i]), o_reg[i] * alpha);
         }
       }
+      sum_exp = sum_exp * alpha + prob;
+      max_score = next_max;
     }
-    __syncthreads();
-
-    float dot = 0.0f;
-#pragma unroll
-    for (int32_t i = 0; i < 8; ++i) {
-      dot = fmaf(q_reg[i], k_smem[lane * 8 + i], dot);
+    if constexpr (sizeof(T) == 2U) {
+      __syncthreads();
     }
-#pragma unroll
-    for (int32_t offset = 16; offset > 0; offset >>= 1) {
-      dot += __shfl_xor_sync(0xFFFFFFFFU, dot, offset);
-    }
-
-    const float next_max = fmaxf(max_score, dot);
-    const float alpha = __expf(max_score - next_max);
-    const float prob = __expf(dot - next_max);
-#pragma unroll
-    for (int32_t i = 0; i < 8; ++i) {
-      o_reg[i] = fmaf(prob, v_smem[lane * 8 + i], o_reg[i] * alpha);
-    }
-    sum_exp = sum_exp * alpha + prob;
-    max_score = next_max;
-    __syncthreads();
   }
 
 #pragma unroll

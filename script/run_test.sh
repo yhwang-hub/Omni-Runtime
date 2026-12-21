@@ -195,10 +195,11 @@ function run_tests() {
         ${#target_list[@]} -eq 1 &&
         ("${target_list[0]}" == "//example:qwen3_vl_inference_test" ||
          "${target_list[0]}" == "//example:qwen3.8_27B_nvfp4_inference_test" ||
-         "${target_list[0]}" == "//example:qwen3.8_27B_fp8_inference_test") ]]; then
+         "${target_list[0]}" == "//example:qwen3.8_27B_fp8_inference_test" ||
+         "${target_list[0]}" == "//example:alpamayo2_edge_test") ]]; then
     is_model_streaming=true
     bazel_command="run"
-    info "Running the Qwen inference test binary with live token output (bazel run)."
+    info "Running the model inference test binary with live token output (bazel run)."
   fi
 
   local bazel_arguments=(

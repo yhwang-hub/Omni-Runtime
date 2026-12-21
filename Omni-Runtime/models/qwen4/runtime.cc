@@ -47,6 +47,11 @@ bool Qwen4Executor::AllocateStorage() {
       {"positions", batch * 3U * sizeof(int32_t)},
       {"cache_position", sizeof(int32_t)},
       {"sample", static_cast<size_t>(kMaxVerifyTokens) * sizeof(int32_t)},
+      {"sampling_params", 2U * sizeof(float)},
+      {"sampling_seed", sizeof(uint64_t)},
+      {"sampling_step", sizeof(int32_t)},
+      {"sampling_draft_tokens", static_cast<size_t>(kMaxVerifyTokens) * sizeof(int32_t)},
+      {"present_tokens", static_cast<size_t>(c.vocabulary_size) * sizeof(uint8_t)},
       {"ple_history", static_cast<size_t>(c.ple_ngram_size - 1) * sizeof(int32_t)},
       {"moe_expert_ids", batch * c.expert_used_count * sizeof(int32_t)},
       {"moe_expert_weights", batch * c.expert_used_count * sizeof(float)},
@@ -54,7 +59,7 @@ bool Qwen4Executor::AllocateStorage() {
        batch * c.expert_used_count * c.expert_feed_forward_size * sizeof(float)},
       {"qsa_index_q", batch * qsa_q * sizeof(float)},
       {"decode_partials",
-       std::max<size_t>(24U, static_cast<size_t>(kMaxVerifyTokens) * 8U) * c.query_head_count *
+       std::max<size_t>(24U, static_cast<size_t>(kMaxVerifyTokens) * 16U) * c.query_head_count *
            (c.head_size + 2U) * sizeof(float)},
       {"vision_source", patches * v.patch_value_count()},
       {"vision_key", vision_hidden * sizeof(uint16_t)},
@@ -126,39 +131,67 @@ bool Qwen4Executor::AllocateStorage() {
     OMNI_RETURN_VAL_IF(!Allocate("tapped_hidden", tap_bytes), false);
   }
 
+  constexpr size_t kArenaAlign = 256U;
+  const auto align_up = [](const size_t value) {
+    return (value + kArenaAlign - 1U) & ~(kArenaAlign - 1U);
+  };
+  const size_t ple_state_len = static_cast<size_t>(c.ple_conv_kernel - 1) * c.ple_ngram_size;
+  const size_t ple_state_bytes = hc_hidden * ple_state_len * sizeof(float);
+  const size_t conv_bytes = channels * (c.convolution_size - 1) * sizeof(float);
+  const size_t recurrent_bytes = recurrent * c.recurrent_head_size * sizeof(float);
+  const size_t pending_keys_bytes =
+      static_cast<size_t>(c.qsa_indexer_compress_ratio) * c.qsa_indexer_head_dim * sizeof(float);
+  const size_t pending_pos_bytes =
+      static_cast<size_t>(c.qsa_indexer_compress_ratio) * 3U * sizeof(int32_t);
+
+  // Pack all backup-eligible per-layer recurrent/indexer states into one contiguous device arena
+  // so verify backup/restore and prefix checkpoints execute as a single D2D memcpy.
+  size_t arena_bytes = 0U;
+  for (int32_t layer = 0; layer < c.layer_count; ++layer) {
+    if (c.HasPle(layer)) {
+      arena_bytes += align_up(ple_state_bytes);
+    }
+    if (c.IsRecurrent(layer)) {
+      arena_bytes += align_up(conv_bytes) + align_up(recurrent_bytes);
+    } else {
+      arena_bytes += align_up(pending_keys_bytes) + align_up(pending_pos_bytes);
+    }
+  }
+  OMNI_RETURN_VAL_IF(
+      arena_bytes == 0U ||
+          !memory::AllocateDeviceBuffer(context_.backend, arena_bytes, &context_.gpu_memory_bytes,
+                                        &state_.recurrent_state_arena) ||
+          !memory::AllocateDeviceBuffer(context_.backend, arena_bytes, &context_.gpu_memory_bytes,
+                                        &state_.backup_recurrent_state_arena),
+      SetError("failed to allocate contiguous Qwen4 recurrent state arenas"));
+
+  size_t arena_offset = 0U;
+  const auto slice_arena = [&](const size_t bytes, memory::BufferPtr *const dst) -> bool {
+    *dst = memory::Buffer::CreateDeviceBufferView(state_.recurrent_state_arena, arena_offset, bytes);
+    arena_offset += align_up(bytes);
+    return *dst != nullptr;
+  };
+
   state_.layers.resize(c.layer_count);
   for (int32_t layer = 0; layer < c.layer_count; ++layer) {
     auto &state = state_.layers[layer];
     if (c.HasPle(layer)) {
-      const size_t ple_state_len = static_cast<size_t>(c.ple_conv_kernel - 1) * c.ple_ngram_size;
-      const size_t ple_state_bytes = hc_hidden * ple_state_len * sizeof(float);
-      const size_t verify_ple_bytes = static_cast<size_t>(kMaxVerifyTokens) * hc_hidden * scalar_bytes;
+      const size_t verify_ple_bytes =
+          static_cast<size_t>(kMaxVerifyTokens) * hc_hidden * scalar_bytes;
       OMNI_RETURN_VAL_IF(
-          !memory::AllocateDeviceBuffer(context_.backend, ple_state_bytes,
-                                        &context_.gpu_memory_bytes, &state.ple_conv_state) ||
-              !memory::AllocateDeviceBuffer(context_.backend, ple_state_bytes,
-                                            &context_.gpu_memory_bytes,
-                                            &state.backup_ple_conv_state) ||
+          !slice_arena(ple_state_bytes, &state.ple_conv_state) ||
               !memory::AllocateDeviceBuffer(context_.backend, verify_ple_bytes,
                                             &context_.gpu_memory_bytes, &state.verify_ple_conv_in),
           SetError("failed to allocate PLE dilated conv state"));
     }
     if (c.IsRecurrent(layer)) {
-      const size_t conv_bytes = channels * (c.convolution_size - 1) * sizeof(float);
-      const size_t recurrent_bytes = recurrent * c.recurrent_head_size * sizeof(float);
-      const size_t verify_qkv_bytes = static_cast<size_t>(kMaxVerifyTokens) * channels * scalar_bytes;
+      const size_t verify_qkv_bytes =
+          static_cast<size_t>(kMaxVerifyTokens) * channels * scalar_bytes;
       const size_t verify_gate_bytes =
           static_cast<size_t>(kMaxVerifyTokens) * c.recurrent_value_heads * scalar_bytes;
       OMNI_RETURN_VAL_IF(
-          !memory::AllocateDeviceBuffer(context_.backend, conv_bytes, &context_.gpu_memory_bytes,
-                                        &state.convolution) ||
-              !memory::AllocateDeviceBuffer(context_.backend, recurrent_bytes,
-                                            &context_.gpu_memory_bytes, &state.recurrent) ||
-              !memory::AllocateDeviceBuffer(context_.backend, conv_bytes,
-                                            &context_.gpu_memory_bytes,
-                                            &state.backup_convolution) ||
-              !memory::AllocateDeviceBuffer(context_.backend, recurrent_bytes,
-                                            &context_.gpu_memory_bytes, &state.backup_recurrent) ||
+          !slice_arena(conv_bytes, &state.convolution) ||
+              !slice_arena(recurrent_bytes, &state.recurrent) ||
               !memory::AllocateDeviceBuffer(context_.backend, verify_qkv_bytes,
                                             &context_.gpu_memory_bytes, &state.verify_qkv) ||
               !memory::AllocateDeviceBuffer(context_.backend, verify_gate_bytes,
@@ -168,10 +201,6 @@ bool Qwen4Executor::AllocateStorage() {
           SetError("failed to allocate recurrent layer state"));
     } else {
       const size_t comp_blocks = capacity / static_cast<size_t>(c.qsa_indexer_compress_ratio);
-      const size_t pending_keys_bytes = static_cast<size_t>(c.qsa_indexer_compress_ratio) *
-                                        c.qsa_indexer_head_dim * sizeof(float);
-      const size_t pending_pos_bytes =
-          static_cast<size_t>(c.qsa_indexer_compress_ratio) * 3U * sizeof(int32_t);
       const size_t verify_qsa_qk_bytes =
           static_cast<size_t>(kMaxVerifyTokens) * qsa_qk * scalar_bytes;
       OMNI_RETURN_VAL_IF(
@@ -179,17 +208,8 @@ bool Qwen4Executor::AllocateStorage() {
                                         &context_.gpu_memory_bytes, &state.key) ||
               !memory::AllocateDeviceBuffer(context_.backend, capacity * kv * sizeof(uint16_t),
                                             &context_.gpu_memory_bytes, &state.value) ||
-              !memory::AllocateDeviceBuffer(context_.backend, pending_keys_bytes,
-                                            &context_.gpu_memory_bytes, &state.qsa_pending_keys) ||
-              !memory::AllocateDeviceBuffer(context_.backend, pending_pos_bytes,
-                                            &context_.gpu_memory_bytes,
-                                            &state.qsa_pending_positions) ||
-              !memory::AllocateDeviceBuffer(context_.backend, pending_keys_bytes,
-                                            &context_.gpu_memory_bytes,
-                                            &state.backup_qsa_pending_keys) ||
-              !memory::AllocateDeviceBuffer(context_.backend, pending_pos_bytes,
-                                            &context_.gpu_memory_bytes,
-                                            &state.backup_qsa_pending_positions) ||
+              !slice_arena(pending_keys_bytes, &state.qsa_pending_keys) ||
+              !slice_arena(pending_pos_bytes, &state.qsa_pending_positions) ||
               !memory::AllocateDeviceBuffer(context_.backend, verify_qsa_qk_bytes,
                                             &context_.gpu_memory_bytes, &state.verify_qsa_qk) ||
               !memory::AllocateDeviceBuffer(
@@ -202,19 +222,13 @@ bool Qwen4Executor::AllocateStorage() {
 }
 
 bool Qwen4Executor::ResetState() {
+  OMNI_RETURN_VAL_IF(state_.recurrent_state_arena == nullptr ||
+                         !state_.recurrent_state_arena->Fill(0U),
+                     SetError("failed to reset Qwen4 recurrent state arena"));
   for (auto &state : state_.layers) {
-    if (state.recurrent != nullptr) {
-      OMNI_RETURN_VAL_IF(!state.recurrent->Fill(0U) || !state.convolution->Fill(0U),
-                         SetError("failed to reset recurrent state"));
-    }
-    if (state.ple_conv_state != nullptr) {
-      OMNI_RETURN_VAL_IF(!state.ple_conv_state->Fill(0U), SetError("failed to reset PLE state"));
-    }
-    if (state.qsa_pending_keys != nullptr) {
-      OMNI_RETURN_VAL_IF(!state.qsa_pending_keys->Fill(0U) ||
-                             !state.qsa_pending_positions->Fill(0U) ||
-                             !state.qsa_compressed_k->Fill(0U),
-                         SetError("failed to reset QSA indexer state"));
+    if (state.qsa_compressed_k != nullptr) {
+      OMNI_RETURN_VAL_IF(!state.qsa_compressed_k->Fill(0U),
+                         SetError("failed to reset QSA compressed key cache"));
     }
   }
   const auto &c = model_.model_config();

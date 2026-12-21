@@ -180,10 +180,11 @@ template <typename T> struct CudaOperator<T, backend::Attention> final {
             ((!args.is_fp16_attention && !args.is_fp16_accumulation && !args.is_ggml_softmax) ||
              !std::is_same_v<T, float>),
         false, ERROR, "FP16 key/value storage requires FP32 mixed attention");
+    const int32_t batch_count = args.batch_count > 0 ? args.batch_count : 1;
     const uint64_t query_count =
-        uint64_t(args.query_token_count) * args.query_head_count * args.head_dim;
+        uint64_t(batch_count) * args.query_token_count * args.query_head_count * args.head_dim;
     const uint64_t cache_count =
-        uint64_t(args.cached_token_count) * args.key_value_head_count * args.head_dim;
+        uint64_t(batch_count) * args.cached_token_count * args.key_value_head_count * args.head_dim;
     const size_t key_value_bytes = args.is_fp16_key_value ? sizeof(uint16_t) : sizeof(T);
     OMNI_RETURN_VAL_IF_LOG(
         !backend::HasElements(args.query, query_count, sizeof(T)) ||
@@ -210,7 +211,8 @@ template <typename T> struct CudaOperator<T, backend::Attention> final {
         .output = backend::cuda_internal::CudaAddress<void>(args.output),
         .decode_partials = backend::cuda_internal::CudaAddress<void>(args.decode_partials),
         .cache_position = backend::cuda_internal::CudaAddress<const int32_t>(args.cache_position),
-        .is_fp16_key_value = args.is_fp16_key_value};
+        .is_fp16_key_value = args.is_fp16_key_value,
+        .batch_count = batch_count};
     if (args.is_fp16_accumulation) {
       OMNI_RETURN_VAL_IF_LOG(
           !IsValidAttention(parameters) || args.head_dim != 72 || args.is_causal ||
@@ -329,13 +331,13 @@ template <typename T> struct CudaOperator<T, backend::Attention> final {
     }
     if constexpr (sizeof(T) == 2U) {
       if (args.query_token_count > 1 && args.head_dim <= 128) {
-        if (args.cache_position.IsValid()) {
-          return args.head_dim <= 80 ? LaunchHalf<80, 64, 0>(parameters)
-                                     : LaunchHalf<128, 64, 0>(parameters);
-        }
         if (kernel::jit::JitRuntime::HasSm120()) {
           return FlashAttentionV4KernelRuntime<T>::CompileAndLaunch("backend_Attention_v4_sm120",
                                                                     parameters);
+        }
+        if (args.cache_position.IsValid()) {
+          return args.head_dim <= 80 ? LaunchHalf<80, 64, 0>(parameters)
+                                     : LaunchHalf<128, 64, 0>(parameters);
         }
       }
     }

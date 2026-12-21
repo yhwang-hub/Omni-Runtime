@@ -110,25 +110,37 @@ template <typename T> struct CudaOperator<T, backend::QsaSparseAttention> final 
       constexpr uint64_t kMaxScoreWorkspaceBytes = 32ULL * 1024ULL * 1024ULL;
       const uint64_t row_score_bytes =
           static_cast<uint64_t>(max_comp_blocks) * static_cast<uint64_t>(sizeof(float));
+      const bool is_decode_or_verify = args.query_token_count <= 8;
+      // Separate fixed-cap workspace tags for resident decode/verify graphs (<=8) vs prefill
+      // graphs (>8) so later larger captures never free/reallocate pointers baked into earlier
+      // CUDA Graphs.
+      const int32_t alloc_tokens =
+          is_decode_or_verify ? 8 : std::max(512, args.query_token_count);
       const int32_t q_batch_cap = std::max(
-          1, std::min(args.query_token_count,
-                      static_cast<int32_t>(kMaxScoreWorkspaceBytes / std::max<uint64_t>(1ULL, row_score_bytes))));
+          1, std::min(alloc_tokens,
+                      static_cast<int32_t>(kMaxScoreWorkspaceBytes /
+                                           std::max<uint64_t>(1ULL, row_score_bytes))));
       const uint64_t score_bytes = static_cast<uint64_t>(q_batch_cap) * row_score_bytes;
-      const uint64_t sel_blocks_bytes = static_cast<uint64_t>(args.query_token_count) *
+      const uint64_t sel_blocks_bytes = static_cast<uint64_t>(alloc_tokens) *
                                         static_cast<uint64_t>(max_selected_blocks) *
                                         static_cast<uint64_t>(sizeof(int32_t));
       const uint64_t sel_counts_bytes =
-          static_cast<uint64_t>(args.query_token_count) * static_cast<uint64_t>(sizeof(int32_t));
+          static_cast<uint64_t>(alloc_tokens) * static_cast<uint64_t>(sizeof(int32_t));
       api::KernelWorkspaceArena &arena = api::KernelWorkspaceArena::DefaultCudaArena();
       backend::DeviceView scores_view{};
       backend::DeviceView blocks_view{};
       backend::DeviceView counts_view{};
-      OMNI_RETURN_VAL_IF(!arena.AcquireWorkspace("qsa_block_scores", score_bytes, &scores_view),
+      const char *const scores_tag =
+          is_decode_or_verify ? "qsa_decode_block_scores" : "qsa_prefill_block_scores";
+      const char *const blocks_tag =
+          is_decode_or_verify ? "qsa_decode_selected_blocks" : "qsa_prefill_selected_blocks";
+      const char *const counts_tag =
+          is_decode_or_verify ? "qsa_decode_selected_counts" : "qsa_prefill_selected_counts";
+      OMNI_RETURN_VAL_IF(!arena.AcquireWorkspace(scores_tag, score_bytes, &scores_view), false);
+      OMNI_RETURN_VAL_IF(!arena.AcquireWorkspace(blocks_tag, sel_blocks_bytes, &blocks_view),
                          false);
-      OMNI_RETURN_VAL_IF(
-          !arena.AcquireWorkspace("qsa_selected_blocks", sel_blocks_bytes, &blocks_view), false);
-      OMNI_RETURN_VAL_IF(
-          !arena.AcquireWorkspace("qsa_selected_counts", sel_counts_bytes, &counts_view), false);
+      OMNI_RETURN_VAL_IF(!arena.AcquireWorkspace(counts_tag, sel_counts_bytes, &counts_view),
+                         false);
       float *const scores_ptr = backend::cuda_internal::CudaAddress<float>(scores_view);
       int32_t *const blocks_mut_ptr = backend::cuda_internal::CudaAddress<int32_t>(blocks_view);
       int32_t *const counts_mut_ptr = backend::cuda_internal::CudaAddress<int32_t>(counts_view);
@@ -158,10 +170,9 @@ template <typename T> struct CudaOperator<T, backend::QsaSparseAttention> final 
     if (args.query_token_count >= 1 && args.query_token_count <= 8 && args.head_dim == 256 &&
         group_size <= 8 && args.decode_partials.IsValid()) {
       const int32_t max_partitions = std::max(1, (args.cached_token_count + 127) / 128);
-      const int32_t target_parts =
-          args.cached_token_count <= args.indexer_budget
-              ? 8
-              : (args.query_token_count == 1 ? 24 : 8);
+      // Keep identical Split-K partition count across M=1 decode and M=2..8 speculative verify
+      // so reduction trees match bit-for-bit and SM occupancy stays high for both paths.
+      const int32_t target_parts = args.cached_token_count <= args.indexer_budget ? 8 : 16;
       const int32_t partitions = std::min(target_parts, max_partitions);
       const uint64_t needed_partials = static_cast<uint64_t>(args.query_token_count) *
                                        args.query_head_count * partitions * 258ULL;

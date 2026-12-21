@@ -82,7 +82,8 @@ bool InferenceEngine::ValidateRequest(const ModelRequest &request) {
     return true;
   }
   const auto &action = std::get<ActionRequest>(request);
-  OMNI_RETURN_VAL_IF(model_->descriptor().task != ModelTask::kActionPrediction,
+  OMNI_RETURN_VAL_IF(model_->descriptor().task != ModelTask::kActionPrediction &&
+                         !model_->descriptor().supports_actions,
                      SetError("model does not support action prediction"));
   OMNI_RETURN_VAL_IF(action.horizon <= 0, SetError("action horizon is invalid"));
   for (const auto &observation : action.observations) {
@@ -158,6 +159,10 @@ const std::string &InferenceEngine::error_message() const {
 
 const Model *InferenceEngine::model() const {
   return model_.get();
+}
+
+ModelExecutor *InferenceEngine::executor() {
+  return executor_.get();
 }
 
 bool InferenceEngine::SetError(const std::string &message) {

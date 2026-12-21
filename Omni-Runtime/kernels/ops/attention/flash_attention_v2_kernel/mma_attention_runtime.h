@@ -29,17 +29,18 @@ bool LaunchMmaAttention(const std::string &tag, const AttentionArgs &args,
     const int32_t keys = args.head_dim <= 80 ? kSmallKeys : kLargeKeys;
     const int32_t stage_bytes = 2 * kStages * keys * (dimensions + 8) * sizeof(T);
     const int32_t shared_bytes = stage_bytes > 48 * 1024 ? stage_bytes : 0;
+    const uint32_t batch_dim = args.batch_count > 1 ? static_cast<uint32_t>(args.batch_count) : 1U;
     return CudaKernelRuntime::CompileAndLaunch(
         tag, source,
         {.grid_dim = {(static_cast<uint32_t>(args.query_token_count) + query_tile - 1U) /
                           query_tile,
-                      static_cast<uint32_t>(args.query_head_count), 1U},
+                      static_cast<uint32_t>(args.query_head_count), batch_dim},
          .block_dim = {query_tile * 2U, 1U, 1U},
          .shared_memory_bytes = shared_bytes},
         static_cast<const T *>(args.query), static_cast<const T *>(args.key_cache),
         static_cast<const T *>(args.value_cache), args.query_token_count, args.query_head_count,
         args.key_value_head_count, args.cached_token_count, args.start_position, args.head_dim,
-        args.is_causal, static_cast<T *>(args.output));
+        args.is_causal, args.cache_position, static_cast<T *>(args.output));
   }
 }
 

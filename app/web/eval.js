@@ -35,10 +35,78 @@
     }
   }
 
+  function modelCategory(modelKey) {
+    const map = evalState.presets?.model_categories || {};
+    if (map[modelKey]) return map[modelKey];
+    return String(modelKey || "").toLowerCase().startsWith("alpamayo") ? "vla" : "vlm";
+  }
+
+  function syncModelCategoryUi(modelKey, preservePreset = false) {
+    if (!evalState.presets) return;
+    const cat = modelCategory(modelKey);
+    const isVla = cat === "vla";
+
+    // Filter presets strictly by model category (VLA vs Multimodal LLM).
+    const presetSel = $("evalPresetSelect");
+    const prevPreset = preservePreset ? presetSel.value : "";
+    const matching = Object.entries(evalState.presets.presets || {}).filter(
+      ([, v]) => (v.category || "vlm") === cat
+    );
+    presetSel.innerHTML = matching
+      .map(([k, v]) => `<option value="${esc(k)}">${esc(v.name)}</option>`)
+      .join("");
+    const defaultKey = isVla ? "alpamayo_vla" : "standard";
+    const chosenKey =
+      prevPreset && matching.some(([k]) => k === prevPreset)
+        ? prevPreset
+        : matching.some(([k]) => k === defaultKey)
+        ? defaultKey
+        : matching[0]?.[0] || "";
+    presetSel.value = chosenKey;
+
+    // Filter KLD reference models to same category (disable for VLA trajectory models).
+    const refSel = $("evalRefModelSelect");
+    const prevRef = refSel.value || "";
+    const refCandidates = (evalState.presets.models || []).filter(
+      (m) => m !== modelKey && modelCategory(m) === cat
+    );
+    refSel.innerHTML = isVla
+      ? `<option value="">VLA 轨迹模型无需 KLD 参考</option>`
+      : `<option value="">不对比参考模型</option>` +
+        refCandidates.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+    refSel.disabled = isVla;
+    refSel.value = !isVla && refCandidates.includes(prevRef) ? prevRef : "";
+
+    // Show only relevant parameter sections for the active model family.
+    const show = (id, visible) => {
+      const el = $(id);
+      if (el) el.style.display = visible ? "" : "none";
+    };
+    show("evalVlaSection", isVla);
+    show("evalLlmCoreSection", !isVla);
+    show("evalLongSuiteSection", !isVla);
+    show("evalStrategySection", !isVla);
+    show("evalGoldenSection", !isVla);
+    show("evalTextSection", !isVla);
+    show("evalVlmSection", !isVla || chosenKey === "alpamayo_vla_vqa");
+    if ($("evalAdvSummary")) {
+      $("evalAdvSummary").textContent = isVla
+        ? "自定义智能驾驶 VLA 评估参数（ModelScope NuRec 场景数据集 / 候选数 K / 扩散步数 / 采样参数）"
+        : "自定义多模态大语言模型评估项（PPL / 长上下文 NIAH / 性能阶梯 / 机制 A/B / 纯文本与 VLM 基准数据集）";
+    }
+    if (chosenKey) {
+      applyPresetToForm(chosenKey);
+    }
+  }
+
   function applyPresetToForm(presetKey) {
     if (!evalState.presets || !evalState.presets.presets[presetKey]) return;
     const p = evalState.presets.presets[presetKey];
+    const isVla = (p.category || "vlm") === "vla";
     $("evalPresetDesc").textContent = p.description || "";
+    if (isVla && $("evalVlmSection")) {
+      $("evalVlmSection").style.display = (p.vlm_datasets && p.vlm_datasets.length > 0) ? "" : "none";
+    }
     $("evalChkPpl").checked = !!p.enable_ppl;
     $("evalPplWindows").value = p.ppl_windows ?? 4;
     $("evalChkLongPpl").checked = !!p.enable_long_ppl;
@@ -53,6 +121,14 @@
     $("evalChkToolJson").checked = !!p.enable_tool_json;
     $("evalChkMultiturn").checked = !!p.enable_multiturn;
     $("evalChkVisionRobust").checked = !!p.enable_vision_robust;
+    if ($("evalChkVla")) {
+      $("evalChkVla").checked = !!p.enable_vla_openloop;
+      $("evalVlaSamples").value = p.vla_num_samples ?? 6;
+      $("evalVlaSteps").value = p.vla_diffusion_steps ?? 10;
+      $("evalVlaTemp").value = p.vla_temperature ?? 0.6;
+      $("evalVlaTopP").value = p.vla_top_p ?? 0.98;
+      $("evalChkVlaVideo").checked = p.vla_render_video !== false;
+    }
     $("evalChkEnableThinking").checked = p.eval_enable_thinking !== false;
     $("evalTemp").value = p.eval_temperature ?? 0;
     $("evalTopP").value = p.eval_top_p ?? 1.0;
@@ -116,31 +192,18 @@
     }
 
     const modelSel = $("evalModelSelect");
-    const refSel = $("evalRefModelSelect");
     const prevModel = modelSel.value || data.active_model;
-    const prevRef = refSel.value || "";
     modelSel.innerHTML = (data.models || [])
       .map((m) => `<option value="${esc(m)}">${esc(m)}${m === data.active_model ? " (当前已加载)" : ""}</option>`)
       .join("");
     modelSel.value = prevModel || (data.models && data.models[0]) || "";
 
-    refSel.innerHTML =
-      `<option value="">不对比参考模型</option>` +
-      (data.models || []).map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
-    refSel.value = prevRef;
-
     renderGoldenSelect(data.golden_sets || []);
-
-    const presetSel = $("evalPresetSelect");
-    if (!presetSel.options.length) {
-      presetSel.innerHTML = Object.entries(data.presets || {})
-        .map(([k, v]) => `<option value="${esc(k)}">${esc(v.name)}</option>`)
-        .join("");
-      presetSel.value = "quick";
+    if (!$("evalTextDatasets").children.length) {
       renderDatasetChips("evalTextDatasets", data.text_benchmarks || [], "text");
       renderDatasetChips("evalVlmDatasets", data.vlm_benchmarks || [], "vlm");
-      applyPresetToForm("quick");
     }
+    syncModelCategoryUi(modelSel.value, $("evalPresetSelect").options.length > 0);
     syncButtons();
   }
 
@@ -379,6 +442,7 @@
     const res = run.results || {};
     const hasAnyResult =
       res.ppl || res.long_context_ppl || res.niah || res.perf_ladder ||
+      (res.vla_openloop && res.vla_openloop.num_clips > 0) ||
       (res.native_suites && res.native_suites.length > 0) ||
       (res.benchmarks && res.benchmarks.length > 0) ||
       (res.mechanism_ab && Object.keys(res.mechanism_ab).length > 0);
@@ -493,11 +557,36 @@
         sub: parts.join(" · "),
       });
     }
-    if (ov.peak_gpu_memory_gb !== undefined) {
+    if (ov.peak_gpu_memory_gb !== undefined && !res.vla_openloop) {
       kpis.push({
         label: "阶梯压测 (TTFT / VRAM)",
         val: `${num(ov.peak_gpu_memory_gb, 1)} GiB`,
         sub: `TTFT ${num(ov.short_ttft_ms, 0)}→${num(ov.long_ttft_ms, 0)}ms · 最低 Decode ${num(ov.ladder_min_decode_tps, 1)} t/s`,
+      });
+    }
+    if (res.vla_openloop && res.vla_openloop.num_clips) {
+      const vla = res.vla_openloop;
+      const hasReal = (vla.real_num_clips || 0) > 0 && vla.real_min_ade_5s_m !== null && vla.real_min_ade_5s_m !== undefined;
+      kpis.push({
+        label: hasReal ? `真实路采 minADE_${vla.num_samples}@5s ↓` : `VLA minADE_${vla.num_samples}@5s ↓`,
+        val: hasReal
+          ? `${num(vla.real_min_ade_5s_m, 3)} m`
+          : vla.min_ade_5s_m !== null && vla.min_ade_5s_m !== undefined
+          ? `${num(vla.min_ade_5s_m, 3)} m`
+          : "-",
+        sub: hasReal
+          ? `${vla.real_num_clips} 真实场景 · 全部均值 ${num(vla.min_ade_5s_m, 3)}m · FDE@5s ${num(vla.real_min_fde_5s_m, 2)}m`
+          : `1s ${num(vla.min_ade_1s_m, 2)}m · 3s ${num(vla.min_ade_3s_m, 2)}m · FDE@5s ${num(vla.min_fde_5s_m, 2)}m`,
+      });
+      kpis.push({
+        label: "VLA 端到端延迟 (P50)",
+        val: `${num(vla.e2e_p50_ms, 0)} ms`,
+        sub: `${num(vla.control_hz_p50, 2)} Hz · P95 ${num(vla.e2e_p95_ms, 0)} ms · 显存 ${num(vla.peak_gpu_memory_gb, 2)} GiB`,
+      });
+      kpis.push({
+        label: "VLA 算子分段 (P50)",
+        val: `Expert ${num(vla.expert_p50_ms, 1)} ms`,
+        sub: `Vision(22帧) ${num(vla.vision_p50_ms, 0)}ms · Prefill ${num(vla.prefill_tps_p50, 0)} t/s · CoT ${num(vla.decode_tps_p50, 1)} t/s`,
       });
     }
     $("evalKpiCards").innerHTML = kpis
@@ -648,6 +737,57 @@
       nativeCard.style.display = "none";
     }
 
+    // 2.9 Alpamayo VLA Open-Loop Trajectory & Video Replay Card
+    const vla = res.vla_openloop;
+    const vlaCard = $("evalVlaCard");
+    if (vlaCard && vla && vla.clips && vla.clips.length) {
+      const fmtM = (v) => (typeof v === "number" && Number.isFinite(v) ? `${v.toFixed(3)} m` : "-");
+      const vRows = vla.clips
+        .map((c, clipIdx) => {
+          const previewUrl = c.preview_file
+            ? `/v1/eval/runs/${encodeURIComponent(run.id)}/videos/${encodeURIComponent(c.preview_file)}`
+            : "";
+          const videoUrl = c.video_file
+            ? `/v1/eval/runs/${encodeURIComponent(run.id)}/videos/${encodeURIComponent(c.video_file)}`
+            : "";
+          const mediaHtml = previewUrl
+            ? `<img src="${previewUrl}" alt="${esc(c.clip_id)}" onclick="window.OmniEval.openVlaReplay(${clipIdx})" title="点击打开逐帧交互回放与误差曲线" style="width:260px;border-radius:6px;border:1px solid var(--border);display:block;background:#0b0f18;cursor:pointer;" />` +
+              `<div class="card-sub" style="margin-top:4px;display:flex;gap:10px;align-items:center;">` +
+              `<a href="javascript:void(0)" onclick="window.OmniEval.openVlaReplay(${clipIdx})" style="color:var(--accent);">🔍 逐帧回放</a>` +
+              `<a href="${previewUrl}" target="_blank" rel="noopener" style="color:var(--muted);">↗ 原图</a>` +
+              (videoUrl ? `<a href="${videoUrl}" download="${esc(c.video_file)}" style="color:var(--muted);">⬇ WebM</a>` : "") +
+              `</div>`
+            : videoUrl
+            ? `<video src="${videoUrl}" controls preload="metadata" loop muted playsinline style="width:260px;border-radius:6px;border:1px solid var(--border);display:block;background:#0b0f18;"></video><div class="card-sub" style="margin-top:4px;"><a href="${videoUrl}" download="${esc(c.video_file)}" style="color:var(--accent);">⬇ 下载 WebM</a></div>`
+            : `<span class="card-sub">无回放</span>`;
+          const kindBadge = c.has_real_video
+            ? `<span class="badge ok" style="font-size:10px;padding:1px 6px;margin-right:4px;">真实路采</span>`
+            : `<span class="badge" style="font-size:10px;padding:1px 6px;margin-right:4px;">合成</span>`;
+          return `
+            <tr>
+              <td>${kindBadge}<strong>${esc(c.title || c.clip_id)}</strong><div class="card-sub">${esc(c.source)} · ${esc(c.nav_text)}</div></td>
+              <td class="nowrap"><strong>${fmtM(c.min_ade_5s_m)}</strong><div class="card-sub">1s ${fmtM(c.min_ade_1s_m)} · 3s ${fmtM(c.min_ade_3s_m)}</div></td>
+              <td class="nowrap">${fmtM(c.min_fde_5s_m)}<div class="card-sub">6.4s ${fmtM(c.min_fde_6_4s_m)}</div></td>
+              <td class="nowrap">${pct(c.action_oob_rate, 1)}</td>
+              <td class="nowrap">${num(c.total_wall_ms, 0)} ms<div class="card-sub">V ${num(c.vision_time_ms, 0)} · P ${num(c.prefill_time_ms, 0)} · E ${num(c.expert_diffusion_time_ms, 0)}</div></td>
+              <td style="max-width:260px;font-size:12px;white-space:pre-wrap;">${esc((c.reasoning_text || "").slice(0, 180))}</td>
+              <td>${mediaHtml}</td>
+            </tr>`;
+        })
+        .join("");
+      vlaCard.innerHTML = `
+        <div class="card-label">Alpamayo VLA 开环轨迹评测与视频回放（K=${vla.num_samples} 候选 · ${vla.diffusion_steps} 步流匹配 · 蓝=GT / 绿=最优预测 / 青=其他候选）</div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>场景 / 导航指令</th><th>minADE@5s ↓</th><th>minFDE@5s ↓</th><th>动作越界</th><th>耗时拆分</th><th>最优 CoT 推理</th><th>轨迹对比视频 (WebM)</th></tr></thead>
+            <tbody>${vRows}</tbody>
+          </table>
+        </div>`;
+      vlaCard.style.display = "";
+    } else if (vlaCard) {
+      vlaCard.style.display = "none";
+    }
+
     // 3. Benchmarks table
     const benches = res.benchmarks || [];
     $("evalBenchCard").style.display = benches.length ? "" : "none";
@@ -749,7 +889,7 @@
           <td>${ov.ppl !== undefined ? num(ov.ppl, 4) : "-"}</td>
           <td>${ov.mean_kld_nats !== undefined ? num(ov.mean_kld_nats, 5) : "-"}</td>
           <td>${ov.text_avg_score !== undefined ? pct(ov.text_avg_score) : "-"}</td>
-          <td>${ov.vlm_avg_score !== undefined ? pct(ov.vlm_avg_score) : "-"}</td>
+          <td>${ov.vlm_avg_score !== undefined ? pct(ov.vlm_avg_score) : (ov.vla_min_ade_5s_m !== undefined ? `ADE ${num(ov.vla_min_ade_5s_m, 3)}m` : "-")}</td>
           <td>${r.duration_sec || 0}s</td>
           <td style="white-space:nowrap;">
             <button onclick="window.OmniEval.selectRun('${esc(r.id)}')">查看</button>
@@ -858,31 +998,42 @@
   async function startEvaluation() {
     const textDatasets = Array.from(document.querySelectorAll("input[data-eval-group='text']:checked")).map((e) => e.value);
     const vlmDatasets = Array.from(document.querySelectorAll("input[data-eval-group='vlm']:checked")).map((e) => e.value);
+    const targetModel = $("evalModelSelect").value;
+    const isVla = modelCategory(targetModel) === "vla";
     const payload = {
-      model: $("evalModelSelect").value,
-      ref_model: $("evalRefModelSelect").value,
+      model: targetModel,
+      ref_model: isVla ? "" : $("evalRefModelSelect").value,
       preset: $("evalPresetSelect").value,
-      enable_ppl: $("evalChkPpl").checked,
+      enable_ppl: !isVla && $("evalChkPpl").checked,
       ppl_windows: Number($("evalPplWindows").value) || 4,
-      enable_long_ppl: $("evalChkLongPpl").checked,
+      enable_long_ppl: !isVla && $("evalChkLongPpl").checked,
       long_context_size: Number($("evalLongCtx").value) || 2048,
       long_bucket_size: Math.max(256, Math.floor((Number($("evalLongCtx").value) || 2048) / 4)),
-      enable_spec_ab: $("evalChkSpecAb").checked,
-      enable_cache_ab: $("evalChkCacheAb").checked,
-      enable_thinking_ab: $("evalChkThinkAb").checked,
-      enable_niah: $("evalChkNiah").checked,
+      enable_spec_ab: !isVla && $("evalChkSpecAb").checked,
+      enable_cache_ab: !isVla && $("evalChkCacheAb").checked,
+      enable_thinking_ab: !isVla && $("evalChkThinkAb").checked,
+      enable_niah: !isVla && $("evalChkNiah").checked,
       niah_lengths: $("evalNiahLengths").value,
-      enable_perf_ladder: $("evalChkPerfLadder").checked,
+      enable_perf_ladder: !isVla && $("evalChkPerfLadder").checked,
       perf_lengths: $("evalPerfLengths").value,
-      enable_tool_json: $("evalChkToolJson").checked,
-      enable_multiturn: $("evalChkMultiturn").checked,
+      enable_tool_json: !isVla && $("evalChkToolJson").checked,
+      enable_multiturn: !isVla && $("evalChkMultiturn").checked,
       enable_vision_robust: $("evalChkVisionRobust").checked,
-      golden_set_id: $("evalGoldenSelect").value || "",
-      eval_enable_thinking: $("evalChkEnableThinking").checked,
+      enable_vla_openloop: isVla && $("evalChkVla") ? $("evalChkVla").checked : false,
+      vla_clip_ids: isVla
+        ? Array.from(document.querySelectorAll("input[data-eval-group='vla_clip']:checked")).map((e) => e.value)
+        : [],
+      vla_num_samples: $("evalVlaSamples") ? Number($("evalVlaSamples").value) || 6 : 6,
+      vla_diffusion_steps: $("evalVlaSteps") ? Number($("evalVlaSteps").value) || 10 : 10,
+      vla_temperature: $("evalVlaTemp") ? Number($("evalVlaTemp").value) : 0.6,
+      vla_top_p: $("evalVlaTopP") ? Number($("evalVlaTopP").value) || 0.98 : 0.98,
+      vla_render_video: $("evalChkVlaVideo") ? $("evalChkVlaVideo").checked : true,
+      golden_set_id: isVla ? "" : ($("evalGoldenSelect").value || ""),
+      eval_enable_thinking: !isVla && $("evalChkEnableThinking").checked,
       eval_temperature: Number($("evalTemp").value) || 0,
       eval_top_p: Number($("evalTopP").value) || 1.0,
       eval_presence_penalty: Number($("evalPenalty").value) || 0,
-      text_datasets: textDatasets,
+      text_datasets: isVla ? [] : textDatasets,
       vlm_datasets: vlmDatasets,
       limit: Number($("evalLimit").value) || 3,
       max_tokens: Number($("evalMaxTokens").value) || 3072,
@@ -922,14 +1073,295 @@
     }
   }
 
+  async function loadVlaClips() {
+    if (!$("evalVlaClipChips")) return;
+    try {
+      const res = await fetch("/v1/eval/vla/clips");
+      if (!res.ok) return;
+      const data = await res.json();
+      const local = data.local_clips || [];
+      $("evalVlaClipChips").innerHTML = local
+        .map(
+          (c) => `
+        <label class="eval-chip" title="${esc(c.nav_text)} (${c.num_frames} 帧)">
+          <input type="checkbox" data-eval-group="vla_clip" value="${esc(c.clip_id)}" checked />
+          <span style="color:${c.has_real_video ? "#34d399" : "var(--muted)"};font-size:11px;font-weight:600;">${c.has_real_video ? "真实" : "合成"}</span>
+          <span>${esc(c.title || c.clip_id)}</span>
+        </label>`
+        )
+        .join("");
+      const sel = $("evalVlaNurecSelect");
+      if (sel) {
+        const prev = sel.value;
+        const remoteList = data.modelscope_ncore || data.modelscope_nurec || [];
+        sel.innerHTML =
+          `<option value="">选择 ModelScope NCore 真实路采场景 (~17MB/场景)...</option>` +
+          remoteList
+            .map(
+              (n) =>
+                `<option value="${esc(n.clip_id)}">${esc(n.clip_id)}${n.clip_ready ? " [已导入真实路采]" : ""}</option>`
+            )
+            .join("");
+        if (prev) sel.value = prev;
+      }
+      const st = data.download_status || {};
+      if ($("evalVlaDownloadStatus")) {
+        $("evalVlaDownloadStatus").textContent = st.error
+          ? `失败: ${st.error}`
+          : st.active
+          ? `${st.message} (${st.pct}%)`
+          : st.message || "";
+      }
+    } catch (_) {}
+  }
+
+  async function downloadVlaNurecClip() {
+    const cid = $("evalVlaNurecSelect") ? $("evalVlaNurecSelect").value : "";
+    if (!cid) {
+      notify("请先选择一个 ModelScope NCore 真实场景 ID", "err");
+      return;
+    }
+    const t0Sec = $("evalVlaT0Sec") ? Math.max(2.5, Math.min(13.0, Number($("evalVlaT0Sec").value) || 4.0)) : 4.0;
+    try {
+      const res = await fetch("/v1/eval/vla/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clip_id: cid, t0_s: t0Sec }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error?.message || "拉取失败");
+      notify(`已开始 Range 按需拉取真实场景 ${cid.slice(0, 8)} (t0=${t0Sec}s, ~17MB)`, "ok");
+      const timer = setInterval(async () => {
+        await loadVlaClips();
+        const r = await fetch("/v1/eval/vla/clips");
+        if (r.ok) {
+          const d = await r.json();
+          if (!d.download_status?.active) {
+            clearInterval(timer);
+            if (!d.download_status?.error) notify(`真实路采场景 ${cid.slice(0, 8)} 已导入就绪`, "ok");
+          }
+        }
+      }, 1500);
+    } catch (err) {
+      notify("拉取真实场景失败: " + err.message, "err");
+    }
+  }
+
+  const vlaReplay = { clip: null, previewBaseUrl: "", step: 0, playing: false, timer: null };
+
+  function stopVlaReplayTimer() {
+    if (vlaReplay.timer) {
+      clearInterval(vlaReplay.timer);
+      vlaReplay.timer = null;
+    }
+    vlaReplay.playing = false;
+    if ($("vlaPlayPauseBtn")) $("vlaPlayPauseBtn").textContent = "▶ 播放";
+  }
+
+  function renderVlaReplayFrame() {
+    const clip = vlaReplay.clip;
+    const canvas = $("vlaReplayCanvas");
+    if (!clip || !canvas) return;
+    const ctx = canvas.getContext("2d");
+    const W = canvas.width;
+    const H = canvas.height;
+    const bevH = 228;
+    const rep = clip.replay || {};
+    const hist = rep.history_xy || [];
+    const gt = rep.gt_xy || [];
+    const best = rep.best_xy || [];
+    const cands = rep.candidates_xy || [];
+    const errs = rep.step_errors_m || [];
+    const total = Math.max(1, best.length || gt.length || 64);
+    const step = Math.max(0, Math.min(total - 1, vlaReplay.step));
+
+    if ($("vlaStepSlider")) {
+      $("vlaStepSlider").max = String(total - 1);
+      $("vlaStepSlider").value = String(step);
+    }
+    if ($("vlaStepLabel")) $("vlaStepLabel").textContent = `${(step * 0.1).toFixed(1)}s`;
+    if (vlaReplay.previewBaseUrl && $("vlaReplayImg")) {
+      const targetSrc = `${vlaReplay.previewBaseUrl}?frame=${step}`;
+      if ($("vlaReplayImg").dataset.frameSrc !== targetSrc) {
+        $("vlaReplayImg").dataset.frameSrc = targetSrc;
+        $("vlaReplayImg").src = targetSrc;
+      }
+    }
+
+    ctx.fillStyle = "#0e1420";
+    ctx.fillRect(0, 0, W, H);
+
+    // 1. Top: Full-range BEV (history + GT + all candidates + 10m grid)
+    const xs = [0];
+    const ys = [0];
+    [hist, gt, best, ...cands].forEach((arr) => arr.forEach((p) => { xs.push(p[0]); ys.push(p[1]); }));
+    const minX = Math.min(...xs) - 2;
+    const maxX = Math.max(...xs) + 4;
+    const maxAbsY = Math.max(8, ...ys.map((y) => Math.abs(y))) + 3;
+    const pad = 18;
+    const scale = Math.min((bevH - 2 * pad) / Math.max(1, maxX - minX), (W - 2 * pad) / Math.max(1, 2 * maxAbsY));
+    const toX = (wy) => W * 0.5 - wy * scale;
+    const toY = (wx) => bevH - pad + minX * scale - wx * scale;
+
+    ctx.strokeStyle = "rgba(95,115,145,0.28)";
+    ctx.lineWidth = 1;
+    ctx.font = "10px monospace";
+    ctx.fillStyle = "#8aa0c0";
+    for (let gx = Math.ceil(minX / 10) * 10; gx <= maxX; gx += 10) {
+      const py = toY(gx);
+      if (py > 8 && py < bevH - 6) {
+        ctx.beginPath(); ctx.moveTo(8, py); ctx.lineTo(W - 8, py); ctx.stroke();
+        ctx.fillText(`${gx}m`, 10, py - 2);
+      }
+    }
+    for (const gy of [-20, -10, 0, 10, 20]) {
+      const px = toX(gy);
+      if (px > 12 && px < W - 12) {
+        ctx.beginPath(); ctx.moveTo(px, 8); ctx.lineTo(px, bevH - 4); ctx.stroke();
+      }
+    }
+    const drawPath = (arr, color, lw) => {
+      if (arr.length < 2) return;
+      ctx.strokeStyle = color; ctx.lineWidth = lw;
+      ctx.beginPath();
+      arr.forEach((p, i) => (i === 0 ? ctx.moveTo(toX(p[1]), toY(p[0])) : ctx.lineTo(toX(p[1]), toY(p[0]))));
+      ctx.stroke();
+    };
+    drawPath(hist, "rgba(130,165,230,0.8)", 2);
+    cands.forEach((c, idx) => { if (idx !== clip.best_candidate_idx) drawPath(c, "rgba(80,230,240,0.35)", 1.3); });
+    drawPath(gt, "#4ba5ff", 3);
+    drawPath(best, "#23f096", 3);
+
+    const gPt = gt[step];
+    const pPt = best[step];
+    if (gPt && pPt) {
+      ctx.strokeStyle = "#ff5a5a"; ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.moveTo(toX(gPt[1]), toY(gPt[0])); ctx.lineTo(toX(pPt[1]), toY(pPt[0])); ctx.stroke();
+    }
+    if (gPt) {
+      ctx.fillStyle = "#4ba5ff"; ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(toX(gPt[1]), toY(gPt[0]), 4.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    }
+    if (pPt) {
+      ctx.fillStyle = "#ffeb41"; ctx.strokeStyle = "#142819"; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(toX(pPt[1]), toY(pPt[0]), 4.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    }
+
+    // 2. Bottom: Instantaneous L2 error curve err(t) across 0..6.3s
+    const cTop = bevH + 10;
+    const cH = H - cTop - 16;
+    ctx.strokeStyle = "rgba(140,160,190,0.3)"; ctx.lineWidth = 1;
+    ctx.strokeRect(26, cTop, W - 36, cH);
+    if (errs.length >= 2) {
+      const maxE = Math.max(0.5, ...errs) * 1.1;
+      ctx.strokeStyle = "#ff8a4c"; ctx.lineWidth = 2;
+      ctx.beginPath();
+      errs.forEach((e, i) => {
+        const px = 26 + (i / (errs.length - 1)) * (W - 36);
+        const py = cTop + cH - (e / maxE) * cH;
+        i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+      const curX = 26 + (step / Math.max(1, errs.length - 1)) * (W - 36);
+      ctx.strokeStyle = "#ffeb41"; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.moveTo(curX, cTop); ctx.lineTo(curX, cTop + cH); ctx.stroke();
+      ctx.fillStyle = "#9bb0cc"; ctx.font = "10px monospace";
+      ctx.fillText(`err(t) max ${maxE.toFixed(2)}m`, 30, cTop + 11);
+    }
+
+    const curErr = errs[step];
+    if ($("vlaReplayMetrics")) {
+      const gStr = gPt ? `(${gPt[0].toFixed(2)}, ${gPt[1].toFixed(2)})` : "-";
+      const pStr = pPt ? `(${pPt[0].toFixed(2)}, ${pPt[1].toFixed(2)})` : "-";
+      $("vlaReplayMetrics").textContent =
+        `t=${(step * 0.1).toFixed(1)}s | err=${curErr !== undefined ? curErr.toFixed(3) + "m" : "-"} | GT=${gStr} | Pred=${pStr}`;
+    }
+  }
+
+  function startVlaReplayTimer() {
+    stopVlaReplayTimer();
+    vlaReplay.playing = true;
+    if ($("vlaPlayPauseBtn")) $("vlaPlayPauseBtn").textContent = "⏸ 暂停";
+    vlaReplay.timer = setInterval(() => {
+      const total = (vlaReplay.clip?.replay?.best_xy || []).length || 64;
+      vlaReplay.step = (vlaReplay.step + 1) % total;
+      renderVlaReplayFrame();
+    }, 100);
+  }
+
+  function closeVlaReplay() {
+    stopVlaReplayTimer();
+    const modal = $("vlaReplayModal");
+    if (modal) modal.classList.remove("open");
+  }
+
+  function openVlaReplay(clipIdx) {
+    const run = evalState.selectedRun;
+    const clip = run?.results?.vla_openloop?.clips?.[clipIdx];
+    if (!clip) return;
+    vlaReplay.clip = clip;
+    vlaReplay.step = 0;
+    const previewUrl = clip.preview_file
+      ? `/v1/eval/runs/${encodeURIComponent(run.id)}/videos/${encodeURIComponent(clip.preview_file)}`
+      : "";
+    vlaReplay.previewBaseUrl = previewUrl;
+    const videoUrl = clip.video_file
+      ? `/v1/eval/runs/${encodeURIComponent(run.id)}/videos/${encodeURIComponent(clip.video_file)}`
+      : "";
+    $("vlaReplayTitle").textContent = `${clip.title || clip.clip_id} — 逐帧交互轨迹回放`;
+    $("vlaReplaySub").textContent = `Nav: ${clip.nav_text || "-"} · minADE@5s=${num(clip.min_ade_5s_m, 3)}m · CoT: ${(clip.reasoning_text || "").trim()}`;
+    $("vlaReplayImg").dataset.frameSrc = "";
+    $("vlaReplayImg").src = previewUrl ? `${previewUrl}?frame=0` : "";
+    $("vlaReplayWebpLink").href = previewUrl || "#";
+    $("vlaReplayWebmLink").href = videoUrl || "#";
+    $("vlaReplayWebmLink").style.display = videoUrl ? "" : "none";
+    $("vlaReplayModal").classList.add("open");
+    renderVlaReplayFrame();
+    startVlaReplayTimer();
+  }
+
   function bindEvalEvents() {
     if (evalState.initialized) return;
     evalState.initialized = true;
     $("evalPresetSelect").onchange = (e) => applyPresetToForm(e.target.value);
+    $("evalModelSelect").onchange = (e) => {
+      syncModelCategoryUi(e.target.value, false);
+    };
+    if ($("downloadVlaClipBtn")) $("downloadVlaClipBtn").onclick = downloadVlaNurecClip;
+    if ($("closeVlaReplayBtn")) $("closeVlaReplayBtn").onclick = closeVlaReplay;
+    if ($("vlaReplayModal")) {
+      $("vlaReplayModal").onclick = (e) => { if (e.target === $("vlaReplayModal")) closeVlaReplay(); };
+    }
+    if ($("vlaPlayPauseBtn")) {
+      $("vlaPlayPauseBtn").onclick = () => (vlaReplay.playing ? stopVlaReplayTimer() : startVlaReplayTimer());
+    }
+    if ($("vlaStepPrevBtn")) {
+      $("vlaStepPrevBtn").onclick = () => {
+        stopVlaReplayTimer();
+        vlaReplay.step = Math.max(0, vlaReplay.step - 1);
+        renderVlaReplayFrame();
+      };
+    }
+    if ($("vlaStepNextBtn")) {
+      $("vlaStepNextBtn").onclick = () => {
+        stopVlaReplayTimer();
+        const total = (vlaReplay.clip?.replay?.best_xy || []).length || 64;
+        vlaReplay.step = Math.min(total - 1, vlaReplay.step + 1);
+        renderVlaReplayFrame();
+      };
+    }
+    if ($("vlaStepSlider")) {
+      $("vlaStepSlider").oninput = (e) => {
+        stopVlaReplayTimer();
+        vlaReplay.step = Number(e.target.value) || 0;
+        renderVlaReplayFrame();
+      };
+    }
     $("startEvalBtn").onclick = startEvaluation;
     $("cancelEvalBtn").onclick = cancelEvaluation;
     $("refreshEvalBtn").onclick = async () => {
       await loadPresets();
+      await loadVlaClips();
       await loadRuns();
     };
     $("closeBadCasesBtn").onclick = () => { $("evalBadCasesCard").style.display = "none"; };
@@ -977,11 +1409,21 @@
     onEnter: async () => {
       bindEvalEvents();
       await loadPresets();
+      await loadVlaClips();
       await loadRuns();
+    },
+    onModelSwitched: async (modelKey) => {
+      await loadPresets();
+      if (modelKey && $("evalModelSelect")) {
+        $("evalModelSelect").value = modelKey;
+        syncModelCategoryUi(modelKey, false);
+      }
     },
     onLeave: () => {
       stopPolling();
+      closeVlaReplay();
     },
+    openVlaReplay,
     selectRun: async (id) => {
       evalState.selectedRunId = id;
       renderHistoryTable();

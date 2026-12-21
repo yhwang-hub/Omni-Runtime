@@ -1,0 +1,48 @@
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "graphs",
+    srcs = glob(["graphs/**/*.yaml"]),
+)
+
+cc_library(
+    name = "alpamayo",
+    srcs = [
+        "action_space.cc",
+        "dflash2_drafter.cc",
+        "executor.cc",
+        "graph_binding.cc",
+        "model.cc",
+        "processor.cc",
+        "weight_schema.cc",
+    ],
+    hdrs = [
+        "action_space.h",
+        "config_define.h",
+        "dflash2_drafter.h",
+        "executor.h",
+        "model.h",
+        "processor.h",
+        "weight_schema.h",
+    ],
+    copts = ["-std=c++20"],
+    data = [":graphs"],
+    deps = [
+        "//Omni-Runtime/backend:backend",
+        "//Omni-Runtime/gguf_serializer:gguf_serializer",
+        "//Omni-Runtime/graph:graph",
+        "//Omni-Runtime/inference:executor",
+        "//Omni-Runtime/inference:generation",
+        "//Omni-Runtime/inference:inference",
+        "//Omni-Runtime/inference:operator_graph",
+        "//Omni-Runtime/inference:weight_loader",
+        "//Omni-Runtime/inference/common/image_preprocessor:image_preprocessor",
+        "//Omni-Runtime/inference/common/inference_config:inference_config",
+        "//Omni-Runtime/inference/common/inference_define:inference_define",
+        "//Omni-Runtime/inference/common/logits_eval:logits_eval",
+        "//Omni-Runtime/inference/common/text_stream:text_stream",
+        "//Omni-Runtime/memory:memory",
+        "//Omni-Runtime/models:model",
+        "//Omni-Runtime/utils:utils",
+    ],
+)

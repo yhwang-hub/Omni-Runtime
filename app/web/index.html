@@ -16,6 +16,7 @@
     <button class="rail-btn" data-view="serving" title="API 接入 (Ctrl+4)">🔌<span class="lbl">接入</span></button>
     <button class="rail-btn" data-view="tools" title="工具与 MCP (Ctrl+5)">🛠<span class="lbl">工具</span></button>
     <button class="rail-btn" data-view="eval" title="模型评估 (Ctrl+6)">🎯<span class="lbl">评估</span></button>
+    <button class="rail-btn" data-view="vla" title="智驾滚动规划与长视频 (Ctrl+7)">🚗<span class="lbl">智驾</span></button>
     <div class="rail-spacer"></div>
     <button class="rail-btn" id="cmdPaletteBtn" title="命令面板 (Ctrl+K)">⌘<span class="lbl">命令</span></button>
     <button class="rail-btn" id="themeToggleBtn" title="切换深浅主题">🌓<span class="lbl">主题</span></button>
@@ -140,6 +141,18 @@
           <div class="toggle-row">
             <span>深度思考 (enable_thinking)</span>
             <input type="checkbox" id="chkEnableThinking" checked />
+          </div>
+          <div class="field-group" id="thinkingBudgetGroup">
+            <label><span>Effort Level</span><span id="effortLevelLabel">High</span></label>
+            <div class="effort-segment" id="effortLevelGroup" role="group" aria-label="Effort Level">
+              <button type="button" class="effort-btn" data-effort="low" data-budget="1024">Low</button>
+              <button type="button" class="effort-btn" data-effort="medium" data-budget="2048">Medium</button>
+              <button type="button" class="effort-btn active" data-effort="high" data-budget="4096">High</button>
+              <button type="button" class="effort-btn" data-effort="extra_high" data-budget="0">Extra High</button>
+            </div>
+            <label style="margin-top:8px;"><span>Thinking Budget (0=不限)</span><span id="thinkingBudgetVal">4096 tok</span></label>
+            <input type="range" id="thinkingBudgetSlider" min="0" max="16384" step="256" value="4096" />
+            <div class="card-sub" style="margin-top:2px;">达到思考预算上限时自动闭合 &lt;/think&gt; 并输出最终正文。</div>
           </div>
           <div class="toggle-row">
             <span>KV / GDN Prefix Cache</span>
@@ -314,8 +327,8 @@
             <div class="card-sub" id="evalPresetDesc" style="margin-top:6px;"></div>
 
             <details class="eval-advanced">
-              <summary>自定义评估项与参数（PPL / 长上下文 NIAH / 性能阶梯 / 机制 A/B / 专项套件 / 推理策略 / 数据集）</summary>
-              <div class="eval-adv-grid">
+              <summary id="evalAdvSummary">自定义评估项与参数</summary>
+              <div class="eval-adv-grid" id="evalLlmCoreSection">
                 <label class="eval-chk"><input type="checkbox" id="evalChkPpl" checked /> 短窗 WikiText-2 PPL</label>
                 <label class="eval-num">PPL 窗口数 <input type="number" id="evalPplWindows" value="4" min="1" max="64" /></label>
                 <label class="eval-chk"><input type="checkbox" id="evalChkLongPpl" checked /> 长上下文分桶 PPL</label>
@@ -327,7 +340,7 @@
                 <label class="eval-num">Max Tokens <input type="number" id="evalMaxTokens" value="3072" min="256" max="8192" step="256" /></label>
               </div>
 
-              <div class="eval-ds-section">
+              <div class="eval-ds-section" id="evalLongSuiteSection">
                 <div class="eval-ds-title">长上下文检索、性能阶梯与工程专项套件</div>
                 <div class="eval-adv-grid">
                   <label class="eval-chk"><input type="checkbox" id="evalChkNiah" checked /> 长上下文大海捞针 (NIAH)</label>
@@ -340,7 +353,7 @@
                 </div>
               </div>
 
-              <div class="eval-ds-section">
+              <div class="eval-ds-section" id="evalStrategySection">
                 <div class="eval-ds-title">评测推理策略（支持 Thinking ON/OFF 与采样对比）</div>
                 <div class="eval-adv-grid">
                   <label class="eval-chk"><input type="checkbox" id="evalChkEnableThinking" checked /> 启用深度思考 (enable_thinking)</label>
@@ -350,7 +363,7 @@
                 </div>
               </div>
 
-              <div class="eval-ds-section">
+              <div class="eval-ds-section" id="evalGoldenSection">
                 <div class="eval-ds-title">自定义业务回归集 (Golden Set · JSONL/JSON)</div>
                 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
                   <select id="evalGoldenSelect" class="model-select" style="min-width:240px;">
@@ -371,11 +384,32 @@
                 </div>
               </div>
 
-              <div class="eval-ds-section">
+              <div class="eval-ds-section" id="evalVlaSection" style="display:none;">
+                <div class="eval-ds-title">Alpamayo 智能驾驶 VLA 轨迹评测（ModelScope NCore 真实 6 相机路采 + 内置场景）</div>
+                <div class="eval-adv-grid">
+                  <label class="eval-chk"><input type="checkbox" id="evalChkVla" /> 启用 VLA 轨迹开环评测</label>
+                  <label class="eval-num">候选轨迹数 K <input type="number" id="evalVlaSamples" value="6" min="1" max="12" style="width:66px;" /></label>
+                  <label class="eval-num">扩散步数 <input type="number" id="evalVlaSteps" value="10" min="1" max="50" style="width:66px;" /></label>
+                  <label class="eval-num">CoT 温度 <input type="number" id="evalVlaTemp" value="0.6" min="0" max="1.5" step="0.05" style="width:70px;" /></label>
+                  <label class="eval-num">Top-P <input type="number" id="evalVlaTopP" value="0.98" min="0.05" max="1.0" step="0.02" style="width:70px;" /></label>
+                  <label class="eval-chk"><input type="checkbox" id="evalChkVlaVideo" checked /> 生成 GT vs 预测轨迹回放</label>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px;">
+                  <select id="evalVlaNurecSelect" class="model-select" style="min-width:260px;">
+                    <option value="">选择 ModelScope NCore 真实路采场景 (~17MB/场景)...</option>
+                  </select>
+                  <label class="eval-num">切片 t0(s) <input type="number" id="evalVlaT0Sec" value="4.0" min="2.5" max="13.0" step="0.5" style="width:64px;" /></label>
+                  <button type="button" id="downloadVlaClipBtn">⬇ 按需拉取真实场景</button>
+                  <span class="card-sub" id="evalVlaDownloadStatus"></span>
+                </div>
+                <div class="eval-ds-chips" id="evalVlaClipChips" style="margin-top:8px;"></div>
+              </div>
+
+              <div class="eval-ds-section" id="evalTextSection">
                 <div class="eval-ds-title">纯文本 LLM 基准（EvalScope · 含代码生成）</div>
                 <div class="eval-ds-chips" id="evalTextDatasets"></div>
               </div>
-              <div class="eval-ds-section">
+              <div class="eval-ds-section" id="evalVlmSection">
                 <div class="eval-ds-title">单图多模态 VLM 基准（EvalScope · 含文档/图表/中文）</div>
                 <div class="eval-ds-chips" id="evalVlmDatasets"></div>
               </div>
@@ -410,6 +444,7 @@
             <div class="eval-detail-grid" id="evalLongPerfGrid" style="display:none;"></div>
             <div class="card" id="evalMechCard" style="display:none;"></div>
             <div class="card" id="evalNativeSuitesCard" style="display:none;"></div>
+            <div class="card" id="evalVlaCard" style="display:none;"></div>
             <div class="card" id="evalBenchCard" style="display:none;">
               <div class="card-label">任务能力评测明细（含 95% Wilson 置信区间与 P50/P95 延迟，点击抽查 Bad Cases）</div>
               <div style="overflow-x:auto;">
@@ -455,6 +490,146 @@
         </div>
       </div>
     </section>
+
+    <!-- VIEW 7: VLA ROLLING PLANNING & LONG VIDEO STUDIO -->
+    <section class="view-pane" id="view-vla">
+      <div class="page-scroll">
+        <div class="page-inner" style="max-width:1280px;">
+          <div class="page-title">
+            <div>
+              <h2>🚗 智驾演练 — VLA 滚动重规划长视频与大规模真实路采验证</h2>
+              <div class="card-sub" style="margin-top:4px;">基于 ModelScope PhysicalAI-AV-NCore（1,147 真实 6 相机场景）执行连续滚动重规划长视频合成与大批量统计跑分</div>
+            </div>
+          </div>
+
+        <div class="card" id="studioModelGuard" style="display:none;align-items:center;justify-content:space-between;gap:12px;border-color:var(--accent);margin-bottom:14px;">
+          <div>
+            <strong>当前活跃模型不是 Alpamayo VLA 模型</strong>
+            <div class="card-sub">请先热切换至 <code>alpamayo2-edge</code> 后再运行连续滚动重规划与长视频生成（不影响其他模型对话与评估）。</div>
+          </div>
+          <button type="button" class="primary" id="studioSwitchVlaBtn">⚡ 一键切换至 alpamayo2-edge</button>
+        </div>
+
+        <div class="card" style="margin-bottom:14px;">
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:space-between;">
+            <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+              <label class="eval-num">任务模式
+                <select id="studioModeSelect" class="model-select" style="min-width:240px;">
+                  <option value="single_rolling">单场景 18s 连续滚动重规划视频</option>
+                  <option value="multi_showreel" selected>多场景无缝串联长视频 (1~6 分钟 Showreel)</option>
+                  <option value="batch_eval">大规模 NCore 批量开环统计跑分 (分工况)</option>
+                </select>
+              </label>
+              <label class="eval-num" id="studioCountWrap">随机抽样场景数 <input type="number" id="studioSampleCount" value="5" min="1" max="200" style="width:66px;" /></label>
+              <label class="eval-num" id="studioReplanWrap">规划频率
+                <select id="studioReplanHz" class="model-select">
+                  <option value="0.5">0.5 Hz (每 2.0s)</option>
+                  <option value="1.0" selected>1.0 Hz (每 1.0s · 推荐)</option>
+                  <option value="2.0">2.0 Hz (每 0.5s)</option>
+                </select>
+              </label>
+              <label class="eval-num" id="studioResWrap">分辨率
+                <select id="studioResolution" class="model-select">
+                  <option value="960x540" selected>960×540 (16:9 高清)</option>
+                  <option value="640x360">640×360 (轻量快速)</option>
+                </select>
+              </label>
+              <label class="eval-num" id="studioT0Wrap" style="display:none;">切片 t0(s) <input type="number" id="studioT0Input" value="4.0" min="2.5" max="13.0" step="0.5" style="width:64px;" /></label>
+              <label class="eval-num">候选 K <input type="number" id="studioSamplesInput" value="1" min="1" max="12" style="width:56px;" /></label>
+              <label class="eval-num">扩散步数 <input type="number" id="studioStepsInput" value="10" min="1" max="50" style="width:58px;" /></label>
+              <label class="eval-num">温度 <input type="number" id="studioTempInput" value="0.0" min="0" max="1.5" step="0.1" style="width:62px;" /></label>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <button type="button" class="primary" id="studioStartBtn">▶ 开始生成 / 验证</button>
+              <button type="button" class="ghost" id="studioCancelBtn" style="display:none;color:var(--danger);">⏹ 取消任务</button>
+            </div>
+          </div>
+
+          <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:space-between;margin-bottom:8px;">
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <input type="text" id="studioSearchInput" placeholder="搜索 1,147 个 NCore 场景 UUID..." style="width:230px;" />
+                <button type="button" id="studioSearchBtn">🔍 搜索</button>
+                <button type="button" class="ghost" id="studioClearSelBtn">清空勾选</button>
+                <button type="button" class="ghost" id="studioRefreshCatBtn">↻ 刷新全库</button>
+                <span class="card-sub" id="studioSelectedInfo"></span>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <span class="card-sub" id="studioCatalogMeta">加载 1,147 场景库...</span>
+                <button type="button" id="studioPrevPageBtn">◀ 上一页</button>
+                <button type="button" id="studioNextPageBtn">下一页 ▶</button>
+              </div>
+            </div>
+            <div class="eval-ds-chips" id="studioCatalogList"></div>
+          </div>
+        </div>
+
+        <div class="card" id="studioProgressCard" style="display:none;margin-bottom:14px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+            <div>
+              <strong id="studioProgStage">执行中...</strong>
+              <span class="card-sub" id="studioProgMsg" style="margin-left:8px;"></span>
+            </div>
+            <span class="badge" id="studioProgPct">0%</span>
+          </div>
+          <div class="eval-prog-track"><div class="eval-prog-fill" id="studioProgFill"></div></div>
+          <div style="display:grid;grid-template-columns:1.2fr 0.8fr;gap:12px;margin-top:10px;align-items:start;">
+            <pre class="eval-log-box" id="studioLogBox" style="margin:0;height:190px;"></pre>
+            <img id="studioLivePreview" alt="Live planning frame" style="width:100%;border-radius:8px;border:1px solid var(--border);background:#090d16;display:none;" />
+          </div>
+        </div>
+
+        <div id="studioResultWrap" style="display:none;flex-direction:column;gap:14px;">
+          <div class="card-grid" id="studioKpiCards"></div>
+          <div class="card" id="studioVideoCard" style="display:none;"></div>
+          <div class="card" id="studioBatchCard" style="display:none;"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-label">历史智驾规划长视频与批测记录</div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>时间 / ID</th><th>模式</th><th>规模</th><th>状态</th><th>核心指标</th><th>耗时</th><th>操作</th></tr></thead>
+              <tbody id="studioHistoryBody"></tbody>
+            </table>
+          </div>
+        </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- VLA Interactive Trajectory Replay Modal -->
+  <div class="modal-scrim" id="vlaReplayModal">
+    <div class="modal-box" style="max-width:960px;width:94vw;padding:16px;max-height:90vh;overflow:auto;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:10px;">
+        <div>
+          <strong id="vlaReplayTitle" style="font-size:15px;">VLA 逐帧轨迹分析</strong>
+          <span class="card-sub" id="vlaReplaySub" style="margin-left:8px;"></span>
+        </div>
+        <button class="ghost" id="closeVlaReplayBtn">✕ 关闭</button>
+      </div>
+      <div style="display:grid;grid-template-columns:minmax(320px,1.25fr) minmax(260px,1fr);gap:14px;align-items:start;">
+        <div>
+          <img id="vlaReplayImg" alt="VLA trajectory replay" style="width:100%;border-radius:8px;border:1px solid var(--border);background:#0b0f18;display:block;" />
+          <div style="display:flex;gap:10px;margin-top:8px;font-size:12px;">
+            <a id="vlaReplayWebpLink" href="#" target="_blank" rel="noopener" style="color:var(--accent);">↗ 原图打开 WebP</a>
+            <a id="vlaReplayWebmLink" href="#" download style="color:var(--muted);">⬇ 下载 WebM 视频</a>
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <canvas id="vlaReplayCanvas" width="380" height="320" style="width:100%;border-radius:8px;border:1px solid var(--border);background:#0e1420;display:block;"></canvas>
+          <div id="vlaReplayMetrics" class="card-sub" style="font-family:monospace;font-size:12px;"></div>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <button type="button" id="vlaStepPrevBtn" title="上一帧 (-0.1s)">◀ -0.1s</button>
+            <button type="button" class="primary" id="vlaPlayPauseBtn">⏸ 暂停</button>
+            <button type="button" id="vlaStepNextBtn" title="下一帧 (+0.1s)">+0.1s ▶</button>
+            <input type="range" id="vlaStepSlider" min="0" max="63" value="0" style="flex:1;" />
+            <span id="vlaStepLabel" style="font-family:monospace;font-size:12px;min-width:46px;text-align:right;">0.0s</span>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- Command Palette Modal (Ctrl+K) -->
@@ -470,6 +645,7 @@
 
   <script src="/markdown.js"></script>
   <script src="/eval.js"></script>
+  <script src="/vla_studio.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

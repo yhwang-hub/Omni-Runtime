@@ -32,6 +32,7 @@ private:
   static constexpr int32_t kMaxVerifyTokens = 8;
   static constexpr size_t kMaxPrefixCheckpoints = 6U;
   static constexpr size_t kMaxVisionPlanCacheEntries = 24U;
+  static constexpr size_t kMaxVisionSeenKeys = 64U;
   static constexpr int32_t kDefaultMaxVisionMergedTokens = 3072;
 
   struct LayerState final {
@@ -40,18 +41,13 @@ private:
     memory::BufferPtr qsa_pending_keys;
     memory::BufferPtr qsa_pending_positions;
     memory::BufferPtr qsa_compressed_k;
-    memory::BufferPtr backup_qsa_pending_keys;
-    memory::BufferPtr backup_qsa_pending_positions;
     memory::BufferPtr verify_qsa_qk;
     memory::BufferPtr convolution;
     memory::BufferPtr recurrent;
-    memory::BufferPtr backup_convolution;
-    memory::BufferPtr backup_recurrent;
     memory::BufferPtr verify_qkv;
     memory::BufferPtr verify_alpha;
     memory::BufferPtr verify_beta;
     memory::BufferPtr ple_conv_state;
-    memory::BufferPtr backup_ple_conv_state;
     memory::BufferPtr verify_ple_conv_in;
   };
 
@@ -60,16 +56,14 @@ private:
     std::string image_path;
     int32_t next_rope_position = 0;
     std::vector<int32_t> ple_history;
-    std::vector<memory::BufferPtr> conv_states;
-    std::vector<memory::BufferPtr> recurrent_states;
-    std::vector<memory::BufferPtr> ple_conv_states;
-    std::vector<memory::BufferPtr> qsa_pending_keys;
-    std::vector<memory::BufferPtr> qsa_pending_positions;
+    memory::BufferPtr recurrent_state_snapshot;
     DFlash2Drafter::StateSnapshot dflash2_snapshot;
     bool has_dflash2 = false;
   };
 
   struct RequestState final {
+    memory::BufferPtr recurrent_state_arena;
+    memory::BufferPtr backup_recurrent_state_arena;
     std::vector<LayerState> layers;
     int32_t used_token_count = 0;
     int32_t next_rope_position = 0;
@@ -85,6 +79,9 @@ private:
     ImageSize cached_input_image_size;
     ImageSize cached_resized_image_size;
     std::vector<PrefixCheckpoint> checkpoints;
+    bool is_stochastic_sampling = false;
+    SamplingConfig sampling_config;
+    std::vector<uint8_t> present_tokens_host;
   };
 
   struct VisionPlanKey final {
@@ -111,13 +108,20 @@ private:
     std::unordered_map<std::string, memory::BufferPtr> buffers;
     size_t gpu_memory_bytes = 0U;
     std::unique_ptr<backend::ExecutionPlan> decode_plan;
+    std::unique_ptr<backend::ExecutionPlan> prefill_plan_512;
+    std::vector<backend::ComputeNode> prefill_embedding_512;
     std::array<std::unique_ptr<backend::ExecutionPlan>, kMaxVerifyTokens + 1> verify_plans;
     std::array<std::unique_ptr<backend::ExecutionPlan>, kMaxVerifyTokens> replay_plans;
     std::vector<VisionPlanEntry> vision_plan_cache;
+    std::vector<VisionPlanKey> vision_seen_keys;
     std::unique_ptr<DFlash2Drafter> dflash2;
   };
 
   bool RunDecodeStep(int32_t *const token, double *const elapsed_ms);
+  bool PrepareGpuSampling(const SamplingConfig &sampling_config, const uint64_t seed);
+  bool MarkPresentTokenOnGpu(const int32_t token_id);
+  bool SampleTokensOnGpu(const int32_t rows, const int32_t *const draft_tokens,
+                         int32_t *const sampled_tokens);
   bool SamplePendingTokenFromLogits(const SamplingConfig &sampling_config,
                                     std::vector<uint8_t> *const present_tokens,
                                     std::vector<float> *const logits_host,

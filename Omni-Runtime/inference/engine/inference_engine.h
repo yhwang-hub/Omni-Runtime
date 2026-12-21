@@ -25,6 +25,7 @@ public:
   const std::string &compute_backend() const;
   const std::string &error_message() const;
   const Model *model() const;
+  ModelExecutor *executor();
 
 private:
   class ExecutionGuard final {

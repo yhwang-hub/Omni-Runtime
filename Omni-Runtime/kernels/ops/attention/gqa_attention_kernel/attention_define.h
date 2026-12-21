@@ -29,6 +29,7 @@ struct AttentionArgs final {
   void *decode_partials = nullptr;
   const int32_t *cache_position = nullptr;
   bool is_fp16_key_value = false;
+  int32_t batch_count = 1;
 };
 #endif
 
@@ -68,9 +69,9 @@ inline bool IsValidAttention(const AttentionArgs &args) {
           args.cached_token_count > std::numeric_limits<int32_t>::max() - 127 ||
           args.start_position >
               std::numeric_limits<int32_t>::max() - args.query_token_count - 127 ||
-          (args.cache_position != nullptr &&
-           ((args.query_token_count == 1 && args.decode_partials == nullptr) ||
-            args.query_token_count > 8 || !args.is_causal)),
+          args.batch_count <= 0 ||
+          (args.cache_position != nullptr && args.query_token_count == 1 &&
+           (args.decode_partials == nullptr || !args.is_causal)),
       false, ERROR, "Invalid attention tensors, dimensions or grouped heads");
   return true;
 }

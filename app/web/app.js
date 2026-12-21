@@ -4,6 +4,14 @@
   const $ = (id) => document.getElementById(id);
   const STORAGE_KEY = "omni_runtime_chat_sessions_v2";
   const THEME_KEY = "omni_runtime_theme";
+  const THINKING_BUDGET_KEY = "omni_runtime_thinking_budget";
+
+  const EFFORT_PRESETS = [
+    { id: "low", label: "Low", budget: 1024 },
+    { id: "medium", label: "Medium", budget: 2048 },
+    { id: "high", label: "High", budget: 4096 },
+    { id: "extra_high", label: "Extra High (不限)", budget: 0 },
+  ];
 
   const state = {
     view: "chat",
@@ -171,12 +179,18 @@
 
   function syncContextTierUI() {
     const tier = state.contextTier || "low";
+    const isVla = !!state.supportsActions;
     const sel = $("contextTierSelect");
-    if (sel) sel.value = tier;
+    if (sel) {
+      sel.value = tier;
+      sel.disabled = isVla;
+      sel.style.display = isVla ? "none" : "";
+    }
     const val = $("maxTokensVal");
-    if (val) val.textContent = TIER_LABELS[tier] || formatTokenCapacity(state.maxContextTokens);
+    if (val) val.textContent = isVla ? formatTokenCapacity(state.maxContextTokens) : (TIER_LABELS[tier] || formatTokenCapacity(state.maxContextTokens));
     document.querySelectorAll("#contextTierGroup .tier-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.tier === tier);
+      btn.disabled = isVla;
     });
   }
 
@@ -336,7 +350,7 @@
   }
 
   const PELICAN_TEST_PROMPT =
-    "创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画，你不需要任何测试创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画，你不需要任何测试。";
+    "创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画，你不需要任何测试创建一个HTML，你不需要任何测试。";
 
   function renderMessages() {
     const container = $("messages");
@@ -544,6 +558,10 @@
           top_k: parseInt($("topKSlider")?.value || "0", 10),
           presence_penalty: parseFloat($("penaltySlider")?.value || "0"),
           enable_thinking: $("chkEnableThinking") ? $("chkEnableThinking").checked : true,
+          thinking_budget:
+            ($("chkEnableThinking") ? $("chkEnableThinking").checked : true) && $("thinkingBudgetSlider")
+              ? parseInt($("thinkingBudgetSlider").value || "0", 10)
+              : 0,
           enable_prefix_cache: $("chkCache").checked,
           enable_speculative: $("chkSpec").checked,
           strip_thinking_history: $("chkStripThink").checked,
@@ -600,9 +618,16 @@
     if (l === "html" || l === "svg") {
       body.innerHTML = `<iframe id="artifactFrame" sandbox="allow-scripts"></iframe>`;
       const frame = $("artifactFrame");
-      frame.srcdoc = l === "svg"
-        ? `<!doctype html><html><body style="margin:0;display:grid;place-items:center;min-height:100vh;background:#fff;">${code}</body></html>`
-        : code;
+      const previewStyle =
+        `<style data-omni-preview>svg[viewBox]{max-width:100%;height:auto;}</style>`;
+      if (l === "svg") {
+        frame.srcdoc = `<!doctype html><html><head>${previewStyle}</head><body style="margin:0;display:grid;place-items:center;min-height:100vh;background:#fff;">${code}</body></html>`;
+      } else {
+        // Inject responsive SVG aspect-ratio guard into preview only (original source stays untouched).
+        frame.srcdoc = /<\/head>/i.test(code)
+          ? code.replace(/<\/head>/i, `${previewStyle}</head>`)
+          : `${previewStyle}${code}`;
+      }
     } else if (l === "markdown" || l === "md") {
       body.innerHTML = `<div class="md">${window.OmniMarkdown.render(code)}</div>`;
     } else {
@@ -732,6 +757,7 @@
   /* -------------------- Health & Model Switching -------------------- */
   function applyHealth(data) {
     state.model = data.model || "omni-model";
+    state.supportsActions = !!data.supports_actions;
     state.contextTier = data.context_tier || "low";
     state.maxContextTokens = Number(data.max_context_tokens || 100000);
     const sel = $("modelSelect");
@@ -784,6 +810,12 @@
       setStatus("就绪", "ok");
       toast(`已切换至 ${target}`, "ok");
       if (state.view === "models") loadModelsCatalog();
+      if (state.view === "eval" && window.OmniEval && window.OmniEval.onModelSwitched) {
+        window.OmniEval.onModelSwitched(target);
+      }
+      if (state.view === "vla" && window.OmniVlaStudio && window.OmniVlaStudio.onModelSwitched) {
+        window.OmniVlaStudio.onModelSwitched(target);
+      }
     } catch (err) {
       toast("切换模型失败: " + err.message, "err");
       $("modelSelect").value = state.model;
@@ -1019,9 +1051,14 @@
       loadToolsConfig();
     } else if (view === "eval" && window.OmniEval) {
       window.OmniEval.onEnter();
+    } else if (view === "vla" && window.OmniVlaStudio) {
+      window.OmniVlaStudio.onEnter();
     }
     if (view !== "eval" && window.OmniEval) {
       window.OmniEval.onLeave();
+    }
+    if (view !== "vla" && window.OmniVlaStudio) {
+      window.OmniVlaStudio.onLeave();
     }
   }
 
@@ -1034,6 +1071,7 @@
     { label: "切换至：API 接入指南", kbd: "Ctrl+4", run: () => switchView("serving") },
     { label: "切换至：工具与 MCP", kbd: "Ctrl+5", run: () => switchView("tools") },
     { label: "切换至：模型效果评估", kbd: "Ctrl+6", run: () => switchView("eval") },
+    { label: "切换至：智驾滚动规划与长视频", kbd: "Ctrl+7", run: () => switchView("vla") },
     { label: "切换最大 Token 档位：低 100K", kbd: "100K", run: () => switchContextTier("low") },
     { label: "切换最大 Token 档位：中 200K", kbd: "200K", run: () => switchContextTier("medium") },
     { label: "切换最大 Token 档位：高 1M", kbd: "1M", run: () => switchContextTier("high") },
@@ -1146,6 +1184,48 @@
     $("topPSlider").oninput = (e) => { $("topPVal").textContent = Number(e.target.value).toFixed(2); };
     if ($("topKSlider")) $("topKSlider").oninput = (e) => { $("topKVal").textContent = String(parseInt(e.target.value, 10)); };
     if ($("penaltySlider")) $("penaltySlider").oninput = (e) => { $("penaltyVal").textContent = Number(e.target.value).toFixed(2); };
+
+    const syncThinkingBudgetUi = (budgetRaw) => {
+      const budget = Math.max(0, Math.min(16384, parseInt(budgetRaw, 10) || 0));
+      if ($("thinkingBudgetSlider")) $("thinkingBudgetSlider").value = String(budget);
+      if ($("thinkingBudgetVal")) {
+        $("thinkingBudgetVal").textContent = budget === 0 ? "不限" : `${budget} tok`;
+      }
+      const exact = EFFORT_PRESETS.find((p) => p.budget === budget);
+      let activeId = exact ? exact.id : "";
+      let activeLabel = exact ? exact.label : (budget === 0 ? "不限" : "Custom");
+      if (!exact && budget > 0) {
+        if (budget <= 1536) activeLabel = "Low (Custom)";
+        else if (budget <= 3072) activeLabel = "Medium (Custom)";
+        else if (budget <= 8192) activeLabel = "High (Custom)";
+        else activeLabel = "Extra High (Custom)";
+      }
+      if ($("effortLevelLabel")) $("effortLevelLabel").textContent = activeLabel;
+      document.querySelectorAll("#effortLevelGroup .effort-btn").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.effort === activeId);
+      });
+      try { localStorage.setItem(THINKING_BUDGET_KEY, String(budget)); } catch (_) {}
+    };
+
+    const syncThinkingToggleState = () => {
+      const enabled = $("chkEnableThinking") ? $("chkEnableThinking").checked : true;
+      if ($("thinkingBudgetGroup")) {
+        $("thinkingBudgetGroup").classList.toggle("disabled", !enabled);
+      }
+    };
+
+    if ($("thinkingBudgetSlider")) {
+      const savedBudget = localStorage.getItem(THINKING_BUDGET_KEY);
+      syncThinkingBudgetUi(savedBudget !== null ? savedBudget : 4096);
+      $("thinkingBudgetSlider").oninput = (e) => syncThinkingBudgetUi(e.target.value);
+      document.querySelectorAll("#effortLevelGroup .effort-btn").forEach((btn) => {
+        btn.onclick = () => syncThinkingBudgetUi(btn.dataset.budget);
+      });
+    }
+    if ($("chkEnableThinking")) {
+      $("chkEnableThinking").onchange = syncThinkingToggleState;
+      syncThinkingToggleState();
+    }
     $("saveSystemPromptBtn").onclick = saveToolsConfig;
     $("saveToolsBtn").onclick = saveToolsConfig;
     $("addMcpBtn").onclick = () => {
@@ -1219,7 +1299,7 @@
         closePalette();
       } else if ((e.ctrlKey || e.metaKey) && ["1", "2", "3", "4", "5", "6"].includes(e.key)) {
         e.preventDefault();
-        const map = { "1": "chat", "2": "monitor", "3": "models", "4": "serving", "5": "tools", "6": "eval" };
+        const map = { "1": "chat", "2": "monitor", "3": "models", "4": "serving", "5": "tools", "6": "eval", "7": "vla" };
         switchView(map[e.key]);
       }
     });

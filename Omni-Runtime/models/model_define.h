@@ -15,6 +15,7 @@ struct ModelDescriptor final {
   std::string architecture;
   ModelTask task = ModelTask::kTextGeneration;
   bool supports_images = false;
+  bool supports_actions = false;
 };
 
 } // namespace inference
