@@ -446,14 +446,20 @@ __global__ void MoeBuildGroupMetaImpl(const int32_t *const __restrict__ expert_i
   __syncthreads();
 
   // Step 4 (parallel prefix sum over unique_count <= 64): compute group_offsets.
+  // Note: blockDim.x is 64 (tid in 0..63), so tid == 64 never runs when unique_count == 64;
+  // write the sentinel group_offsets[unique_count] = total_pairs explicitly from tid == 0.
   const int32_t unique_count = s_unique_count;
-  if (tid <= unique_count) {
+  if (tid < unique_count) {
     int32_t off = 0;
     for (int32_t u = 0; u < tid; ++u) {
       off += static_cast<int32_t>(s_counts[u]);
     }
     s_offsets[tid] = static_cast<uint8_t>(off);
     meta->group_offsets[tid] = static_cast<uint8_t>(off);
+  }
+  if (tid == 0) {
+    s_offsets[unique_count] = static_cast<uint8_t>(total_pairs);
+    meta->group_offsets[unique_count] = static_cast<uint8_t>(total_pairs);
   }
   __syncthreads();
 

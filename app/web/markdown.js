@@ -42,29 +42,36 @@ window.OmniMarkdown = (() => {
     const escaped = escapeHtml(code);
     const l = (lang || "").toLowerCase();
     if (!l || l === "text" || l === "plaintext") return escaped;
-    const tokens = [];
-    const stash = (cls, text) => {
-      const idx = tokens.length;
-      tokens.push(`<span class="${cls}">${text}</span>`);
-      return `\u0000${idx}\u0000`;
-    };
-    let s = escaped;
-    // Comments
+
+    let cmtPat;
     if (["python", "py", "bash", "sh", "yaml", "yml"].includes(l)) {
-      s = s.replace(/(#[^\n]*)/g, (m) => stash("tok-cmt", m));
+      cmtPat = "#[^\\n]*";
+    } else if (["html", "xml", "svg"].includes(l)) {
+      cmtPat = "&lt;!--[\\s\\S]*?--&gt;|\\/\\*[\\s\\S]*?\\*\\/";
     } else {
-      s = s.replace(/(\/\/[^\n]*|\/\*[\s\S]*?\*\/)/g, (m) => stash("tok-cmt", m));
+      cmtPat = "\\/\\/[^\\n]*|\\/\\*[\\s\\S]*?\\*\\/";
     }
-    // Strings
-    s = s.replace(/(&quot;(?:\\.|[^&]|&(?!quot;))*?&quot;|'(?:\\.|[^'])*?')/g, (m) => stash("tok-str", m));
-    // Keywords
-    const kw = /\b(def|class|return|import|from|as|if|elif|else|for|while|break|continue|try|except|finally|with|yield|lambda|async|await|True|False|None|const|let|var|function|export|default|struct|enum|namespace|template|typename|constexpr|static|inline|virtual|override|final|public|private|protected|using|auto|void|bool|int|float|double|switch|case|new|delete|nullptr|__global__|__device__|__shared__|__host__|echo|fi|then|do|done)\b/g;
-    s = s.replace(kw, (m) => stash("tok-kw", m));
-    // Types
-    s = s.replace(/\b(int8_t|int16_t|int32_t|int64_t|uint8_t|uint16_t|uint32_t|uint64_t|size_t|string|vector|List|Dict|Optional|Tuple|Any|float4|uint4|__nv_bfloat16|__half)\b/g, (m) => stash("tok-ty", m));
-    // Numbers
-    s = s.replace(/\b(0x[0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b/g, (m) => stash("tok-num", m));
-    return s.replace(/\u0000(\d+)\u0000/g, (_, idx) => tokens[Number(idx)]);
+
+    const strPat = "&quot;(?:\\\\.|[^&\\n]|&(?!quot;))*?&quot;|'(?:\\\\.|[^'\\n])*?'";
+    const kwPat =
+      "\\b(?:def|class|return|import|from|as|if|elif|else|for|while|break|continue|try|except|finally|with|yield|lambda|async|await|True|False|None|const|let|var|function|export|default|struct|enum|namespace|template|typename|constexpr|static|inline|virtual|override|final|public|private|protected|using|auto|void|bool|int|float|double|switch|case|new|delete|nullptr|__global__|__device__|__shared__|__host__|echo|fi|then|do|done)\\b";
+    const tyPat =
+      "\\b(?:int8_t|int16_t|int32_t|int64_t|uint8_t|uint16_t|uint32_t|uint64_t|size_t|string|vector|List|Dict|Optional|Tuple|Any|float4|uint4|__nv_bfloat16|__half)\\b";
+    const numPat = "\\b(?:0x[0-9a-fA-F]+|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\b";
+
+    // Single-pass tokenizer avoids placeholder collisions between strings, comments, and numbers.
+    const tokenizer = new RegExp(
+      `(${cmtPat})|(${strPat})|(${kwPat})|(${tyPat})|(${numPat})`,
+      "g"
+    );
+    return escaped.replace(tokenizer, (m, cmt, str, kw, ty, num) => {
+      if (cmt !== undefined) return `<span class="tok-cmt">${cmt}</span>`;
+      if (str !== undefined) return `<span class="tok-str">${str}</span>`;
+      if (kw !== undefined) return `<span class="tok-kw">${kw}</span>`;
+      if (ty !== undefined) return `<span class="tok-ty">${ty}</span>`;
+      if (num !== undefined) return `<span class="tok-num">${num}</span>`;
+      return m;
+    });
   }
 
   function renderInline(text) {
@@ -97,10 +104,42 @@ window.OmniMarkdown = (() => {
 
   const codeStore = new Map();
 
+  function normalizeCodeFences(md) {
+    let text = String(md);
+    // 1. Handle raw HTML/SVG documents emitted without an opening ``` fence
+    //    (including models that append a stray closing ``` after </html> or </svg>).
+    const trimmed = text.trimStart();
+    if (!trimmed.startsWith("```")) {
+      const htmlStart = trimmed.match(/^(<!DOCTYPE\s+html\b|<html\b)/i);
+      const svgStart = trimmed.match(/^<svg\b/i);
+      if (htmlStart || svgStart) {
+        const lang = htmlStart ? "html" : "svg";
+        const closeTag = htmlStart ? /<\/html\s*>/i : /<\/svg\s*>/i;
+        const closeMatch = closeTag.exec(trimmed);
+        if (closeMatch) {
+          const endIdx = closeMatch.index + closeMatch[0].length;
+          const docCode = trimmed.slice(0, endIdx);
+          let rest = trimmed.slice(endIdx).replace(/^\s*```[ \t]*\r?\n?/, "");
+          text = "```" + lang + "\n" + docCode + "\n```" + (rest.trim() ? "\n\n" + rest.trim() : "");
+        } else {
+          // Still streaming an unfenced HTML/SVG document.
+          text = "```" + lang + "\n" + trimmed.replace(/\s*```[ \t]*$/, "") + "\n```";
+        }
+      }
+    }
+    // 2. If there is an unclosed opening ``` fence (e.g. while streaming), close it for rendering.
+    const fenceMatches = text.match(/```/g);
+    if (fenceMatches && fenceMatches.length % 2 === 1) {
+      text += "\n```";
+    }
+    return text;
+  }
+
   function render(md) {
     if (!md) return "";
+    const normalized = normalizeCodeFences(md);
     // Split fenced code blocks first, then block math $$...$$ / \[...\]
-    const segments = md.split(/(```[\s\S]*?```)/g);
+    const segments = normalized.split(/(```[\s\S]*?```)/g);
     let html = "";
     for (const seg of segments) {
       if (seg.startsWith("```")) {

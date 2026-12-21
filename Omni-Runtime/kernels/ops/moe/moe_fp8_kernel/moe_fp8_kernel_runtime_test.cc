@@ -187,6 +187,134 @@ TYPED_TEST(MoeFp8BackendTest, MatchesReferenceAcrossDecodeVerifyAndPrefillRegime
   }
 }
 
+TYPED_TEST(MoeFp8BackendTest, VerifyMatchesSingleTokenBitExactAtQwen4Scale) {
+  if constexpr (!std::is_same_v<TypeParam, backend::BFloat16>) {
+    return;
+  }
+  constexpr int32_t kTokens = 8;
+  constexpr int32_t kExperts = 64;
+  constexpr int32_t kTopK = 8;
+  constexpr int32_t kHidden = 2048;
+  constexpr int32_t kInter = 512;
+
+  const size_t gu_size = static_cast<size_t>(kExperts) * kInter * kHidden;
+  const size_t gu_scales_size = static_cast<size_t>(kExperts) * (kInter / 128) * (kHidden / 128);
+  const size_t dn_size = static_cast<size_t>(kExperts) * kHidden * kInter;
+  const size_t dn_scales_size = static_cast<size_t>(kExperts) * (kHidden / 128) * (kInter / 128);
+
+  std::vector<uint8_t> gate_w(gu_size);
+  std::vector<uint8_t> up_w(gu_size);
+  std::vector<uint8_t> down_w(dn_size);
+  for (size_t i = 0U; i < gu_size; ++i) {
+    gate_w[i] = MakeSmallFp8Code(static_cast<int32_t>(i * 7U + 3U));
+    up_w[i] = MakeSmallFp8Code(static_cast<int32_t>(i * 11U + 5U));
+  }
+  for (size_t i = 0U; i < dn_size; ++i) {
+    down_w[i] = MakeSmallFp8Code(static_cast<int32_t>(i * 13U + 1U));
+  }
+  std::vector<float> gate_s(gu_scales_size, 0.025F);
+  std::vector<float> up_s(gu_scales_size, 0.020F);
+  std::vector<float> down_s(dn_scales_size, 0.022F);
+  const auto input = test::BackendInput<TypeParam>(static_cast<size_t>(kTokens) * kHidden, 23);
+
+  // Test both unique_count == 64 (worst-case sentinel) and overlapping experts.
+  std::vector<std::vector<int32_t>> id_patterns(2, std::vector<int32_t>(kTokens * kTopK));
+  for (int32_t t = 0; t < kTokens; ++t) {
+    for (int32_t k = 0; k < kTopK; ++k) {
+      id_patterns[0][t * kTopK + k] = t * kTopK + k;
+      id_patterns[1][t * kTopK + k] = (k == 0) ? 5 : ((t / 2 + k * 5) % kExperts);
+    }
+  }
+  std::vector<float> expert_weights(kTokens * kTopK);
+  for (int32_t i = 0; i < kTokens * kTopK; ++i) {
+    expert_weights[i] = 0.06F + 0.015F * static_cast<float>(i % kTopK);
+  }
+
+  for (size_t device = 0U; device < this->devices().size(); ++device) {
+    if (this->devices()[device]->kind() != backend::BackendKind::kCuda) {
+      continue;
+    }
+    auto make_buf = [&](const auto &vec) {
+      return memory::Buffer::CreateDeviceBufferFromVector(this->devices()[device], vec);
+    };
+    auto in_buf = make_buf(input);
+    auto w_buf = make_buf(expert_weights);
+    auto gw_buf = make_buf(gate_w);
+    auto gs_buf = make_buf(gate_s);
+    auto uw_buf = make_buf(up_w);
+    auto us_buf = make_buf(up_s);
+    auto dw_buf = make_buf(down_w);
+    auto ds_buf = make_buf(down_s);
+    auto inter_buf = make_buf(std::vector<float>(kTokens * kTopK * kInter, 0.0F));
+    auto out_verify_buf = make_buf(std::vector<TypeParam>(kTokens * kHidden));
+    ASSERT_TRUE(in_buf && w_buf && gw_buf && gs_buf && uw_buf && us_buf && dw_buf && ds_buf &&
+                inter_buf && out_verify_buf);
+
+    for (const auto &expert_ids : id_patterns) {
+      auto ids_buf = make_buf(expert_ids);
+      ASSERT_TRUE(ids_buf != nullptr);
+      ASSERT_TRUE(this->devices()[device]->Compute(
+          test::BackendType<TypeParam>(),
+          backend::MoeFp8Ffn{.input = in_buf->view(),
+                             .expert_ids = ids_buf->view(),
+                             .expert_weights = w_buf->view(),
+                             .gate_weight = gw_buf->view(),
+                             .gate_scales = gs_buf->view(),
+                             .up_weight = uw_buf->view(),
+                             .up_scales = us_buf->view(),
+                             .down_weight = dw_buf->view(),
+                             .down_scales = ds_buf->view(),
+                             .intermediate = inter_buf->view(),
+                             .token_count = kTokens,
+                             .expert_count = kExperts,
+                             .top_k = kTopK,
+                             .hidden_size = kHidden,
+                             .intermediate_size = kInter,
+                             .output = out_verify_buf->view()}));
+      std::vector<TypeParam> verify_raw(kTokens * kHidden);
+      ASSERT_TRUE(
+          out_verify_buf->CopyToHost(verify_raw.size() * sizeof(TypeParam), verify_raw.data()));
+
+      for (int32_t t = 0; t < kTokens; ++t) {
+        std::vector<TypeParam> in1(input.begin() + t * kHidden, input.begin() + (t + 1) * kHidden);
+        std::vector<int32_t> ids1(expert_ids.begin() + t * kTopK,
+                                  expert_ids.begin() + (t + 1) * kTopK);
+        std::vector<float> w1(expert_weights.begin() + t * kTopK,
+                              expert_weights.begin() + (t + 1) * kTopK);
+        auto in1_buf = make_buf(in1);
+        auto ids1_buf = make_buf(ids1);
+        auto w1_buf = make_buf(w1);
+        auto inter1_buf = make_buf(std::vector<float>(kTopK * kInter, 0.0F));
+        auto out1_buf = make_buf(std::vector<TypeParam>(kHidden));
+        ASSERT_TRUE(this->devices()[device]->Compute(
+            test::BackendType<TypeParam>(),
+            backend::MoeFp8Ffn{.input = in1_buf->view(),
+                               .expert_ids = ids1_buf->view(),
+                               .expert_weights = w1_buf->view(),
+                               .gate_weight = gw_buf->view(),
+                               .gate_scales = gs_buf->view(),
+                               .up_weight = uw_buf->view(),
+                               .up_scales = us_buf->view(),
+                               .down_weight = dw_buf->view(),
+                               .down_scales = ds_buf->view(),
+                               .intermediate = inter1_buf->view(),
+                               .token_count = 1,
+                               .expert_count = kExperts,
+                               .top_k = kTopK,
+                               .hidden_size = kHidden,
+                               .intermediate_size = kInter,
+                               .output = out1_buf->view()}));
+        std::vector<TypeParam> row_raw(kHidden);
+        ASSERT_TRUE(out1_buf->CopyToHost(row_raw.size() * sizeof(TypeParam), row_raw.data()));
+        for (int32_t d = 0; d < kHidden; ++d) {
+          EXPECT_EQ(test::BackendFloat(verify_raw[t * kHidden + d]), test::BackendFloat(row_raw[d]))
+              << "Bitwise mismatch at token=" << t << " col=" << d;
+        }
+      }
+    }
+  }
+}
+
 TEST(MoeFp8ValidationTest, RejectsInvalidArguments) {
   backend::OpenCLInvocation call;
   backend::MoeFp8Ffn op{};

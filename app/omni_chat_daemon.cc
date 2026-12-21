@@ -14,6 +14,8 @@
 #include "Omni-Runtime/inference/common/inference_define/inference_define.h"
 #include "Omni-Runtime/inference/common/logits_eval/logits_eval_runner.h"
 #include "Omni-Runtime/inference/engine/inference_engine.h"
+#include "Omni-Runtime/models/alpamayo/config_define.h"
+#include "Omni-Runtime/models/alpamayo/executor.h"
 #include "Omni-Runtime/utils/utils.h"
 
 namespace omni_runtime {
@@ -180,6 +182,21 @@ public:
     return true;
   }
 
+  bool ParseInt64(int64_t *const out) {
+    OMNI_RETURN_VAL_IF(out == nullptr, false);
+    SkipWhitespace();
+    const size_t start = pos_;
+    if (pos_ < source_.size() && source_[pos_] == '-') {
+      ++pos_;
+    }
+    while (pos_ < source_.size() && source_[pos_] >= '0' && source_[pos_] <= '9') {
+      ++pos_;
+    }
+    OMNI_RETURN_VAL_IF(pos_ == start, false);
+    *out = std::stoll(source_.substr(start, pos_ - start));
+    return true;
+  }
+
   bool ParseUInt64(uint64_t *const out) {
     OMNI_RETURN_VAL_IF(out == nullptr, false);
     SkipWhitespace();
@@ -280,7 +297,93 @@ struct DaemonCommand final {
   std::string id;
   inference::GenerationRequest request;
   inference::LogitsCorpusEvalConfig eval_config;
+  inference::alpamayo::AlpamayoTrajectoryRequest trajectory_request;
+  int32_t trajectory_num_samples = 1;
 };
+
+bool ParseFloatArray(MiniJsonParser *const parser, std::vector<float> *const out) {
+  OMNI_RETURN_VAL_IF(parser == nullptr || out == nullptr || !parser->Consume('['), false);
+  out->clear();
+  char ch = '\0';
+  if (parser->Peek(&ch) && ch == ']') {
+    return parser->Consume(']');
+  }
+  while (true) {
+    float value = 0.0F;
+    OMNI_RETURN_VAL_IF(!parser->ParseFloat(&value), false);
+    out->push_back(value);
+    OMNI_RETURN_VAL_IF(!parser->Peek(&ch), false);
+    if (ch == ',') {
+      OMNI_RETURN_VAL_IF(!parser->Consume(','), false);
+      continue;
+    }
+    return parser->Consume(']');
+  }
+}
+
+bool ParseCameraFrameObject(MiniJsonParser *const parser,
+                            inference::alpamayo::AlpamayoCameraFrame *const frame) {
+  OMNI_RETURN_VAL_IF(parser == nullptr || frame == nullptr || !parser->Consume('{'), false);
+  char ch = '\0';
+  if (parser->Peek(&ch) && ch == '}') {
+    return parser->Consume('}');
+  }
+  while (true) {
+    std::string key;
+    OMNI_RETURN_VAL_IF(!parser->ParseString(&key) || !parser->Consume(':'), false);
+    if (key == "camera_id") {
+      OMNI_RETURN_VAL_IF(!parser->ParseInt32(&frame->camera_id), false);
+    } else if (key == "timestamp_us") {
+      OMNI_RETURN_VAL_IF(!parser->ParseInt64(&frame->timestamp_us), false);
+    } else if (key == "image_path") {
+      OMNI_RETURN_VAL_IF(!parser->ParseString(&frame->image_path), false);
+    } else if (key == "min_pixels") {
+      OMNI_RETURN_VAL_IF(!parser->ParseInt32(&frame->min_pixels), false);
+    } else if (key == "max_pixels") {
+      OMNI_RETURN_VAL_IF(!parser->ParseInt32(&frame->max_pixels), false);
+    } else {
+      OMNI_RETURN_VAL_IF(!parser->SkipValue(), false);
+    }
+    OMNI_RETURN_VAL_IF(!parser->Peek(&ch), false);
+    if (ch == ',') {
+      OMNI_RETURN_VAL_IF(!parser->Consume(','), false);
+      continue;
+    }
+    return parser->Consume('}');
+  }
+}
+
+bool ParseEgoPoseObject(MiniJsonParser *const parser,
+                        inference::alpamayo::AlpamayoEgoPose *const pose) {
+  OMNI_RETURN_VAL_IF(parser == nullptr || pose == nullptr || !parser->Consume('{'), false);
+  char ch = '\0';
+  if (parser->Peek(&ch) && ch == '}') {
+    return parser->Consume('}');
+  }
+  while (true) {
+    std::string key;
+    OMNI_RETURN_VAL_IF(!parser->ParseString(&key) || !parser->Consume(':'), false);
+    if (key == "xyz") {
+      std::vector<float> vals;
+      OMNI_RETURN_VAL_IF(!ParseFloatArray(parser, &vals) || vals.size() != 3U, false);
+      pose->xyz_m = {vals[0], vals[1], vals[2]};
+    } else if (key == "rot") {
+      std::vector<float> vals;
+      OMNI_RETURN_VAL_IF(!ParseFloatArray(parser, &vals) || vals.size() != 9U, false);
+      for (size_t i = 0U; i < 9U; ++i) {
+        pose->rotation[i] = vals[i];
+      }
+    } else {
+      OMNI_RETURN_VAL_IF(!parser->SkipValue(), false);
+    }
+    OMNI_RETURN_VAL_IF(!parser->Peek(&ch), false);
+    if (ch == ',') {
+      OMNI_RETURN_VAL_IF(!parser->Consume(','), false);
+      continue;
+    }
+    return parser->Consume('}');
+  }
+}
 
 bool ParseMessageObject(MiniJsonParser *const parser, inference::ChatMessage *const message) {
   OMNI_RETURN_VAL_IF(parser == nullptr || message == nullptr || !parser->Consume('{'), false);
@@ -392,6 +495,64 @@ bool ParseCommandLine(const std::string &line, DaemonCommand *const command) {
           break;
         }
       }
+    } else if (key == "navigation_text") {
+      OMNI_RETURN_VAL_IF(!parser.ParseString(&command->trajectory_request.navigation_text), false);
+    } else if (key == "system_prompt") {
+      OMNI_RETURN_VAL_IF(!parser.ParseString(&command->trajectory_request.system_prompt), false);
+    } else if (key == "max_cot_tokens") {
+      OMNI_RETURN_VAL_IF(!parser.ParseInt32(&command->trajectory_request.max_cot_tokens), false);
+    } else if (key == "diffusion_steps") {
+      OMNI_RETURN_VAL_IF(!parser.ParseInt32(&command->trajectory_request.diffusion_steps), false);
+    } else if (key == "diffusion_temperature") {
+      OMNI_RETURN_VAL_IF(!parser.ParseFloat(&command->trajectory_request.diffusion_temperature),
+                         false);
+    } else if (key == "is_deterministic_noise") {
+      OMNI_RETURN_VAL_IF(!parser.ParseBool(&command->trajectory_request.is_deterministic_noise),
+                         false);
+    } else if (key == "num_samples") {
+      OMNI_RETURN_VAL_IF(!parser.ParseInt32(&command->trajectory_num_samples), false);
+    } else if (key == "camera_frames") {
+      OMNI_RETURN_VAL_IF(!parser.Consume('['), false);
+      if (!parser.Peek(&ch)) {
+        return false;
+      }
+      if (ch == ']') {
+        OMNI_RETURN_VAL_IF(!parser.Consume(']'), false);
+      } else {
+        while (true) {
+          inference::alpamayo::AlpamayoCameraFrame frame;
+          OMNI_RETURN_VAL_IF(!ParseCameraFrameObject(&parser, &frame), false);
+          command->trajectory_request.camera_frames.push_back(std::move(frame));
+          OMNI_RETURN_VAL_IF(!parser.Peek(&ch), false);
+          if (ch == ',') {
+            OMNI_RETURN_VAL_IF(!parser.Consume(','), false);
+            continue;
+          }
+          OMNI_RETURN_VAL_IF(!parser.Consume(']'), false);
+          break;
+        }
+      }
+    } else if (key == "ego_history_poses") {
+      OMNI_RETURN_VAL_IF(!parser.Consume('['), false);
+      if (!parser.Peek(&ch)) {
+        return false;
+      }
+      if (ch == ']') {
+        OMNI_RETURN_VAL_IF(!parser.Consume(']'), false);
+      } else {
+        while (true) {
+          inference::alpamayo::AlpamayoEgoPose pose;
+          OMNI_RETURN_VAL_IF(!ParseEgoPoseObject(&parser, &pose), false);
+          command->trajectory_request.ego_history_poses.push_back(std::move(pose));
+          OMNI_RETURN_VAL_IF(!parser.Peek(&ch), false);
+          if (ch == ',') {
+            OMNI_RETURN_VAL_IF(!parser.Consume(','), false);
+            continue;
+          }
+          OMNI_RETURN_VAL_IF(!parser.Consume(']'), false);
+          break;
+        }
+      }
     } else if (key == "stop_sequences") {
       OMNI_RETURN_VAL_IF(!parser.Consume('['), false);
       if (!parser.Peek(&ch)) {
@@ -438,9 +599,11 @@ public:
 
   void Run() {
     EmitLine("{\"type\":\"ready\",\"model\":\"" +
-             EscapeJson(engine_.model()->descriptor().architecture) + "\",\"backend\":\"" + EscapeJson(engine_.compute_backend()) +
-             "\",\"supports_images\":" +
-             (engine_.model()->descriptor().supports_images ? "true" : "false") + "}");
+             EscapeJson(engine_.model()->descriptor().architecture) + "\",\"backend\":\"" +
+             EscapeJson(engine_.compute_backend()) + "\",\"supports_images\":" +
+             (engine_.model()->descriptor().supports_images ? "true" : "false") +
+             ",\"supports_actions\":" +
+             (engine_.model()->descriptor().supports_actions ? "true" : "false") + "}");
     std::thread reader([this]() { ReadLoop(); });
     while (true) {
       DaemonCommand command;
@@ -457,6 +620,8 @@ public:
       }
       if (command.type == "eval_logits") {
         ProcessEvalLogits(&command);
+      } else if (command.type == "predict_trajectory") {
+        ProcessPredictTrajectory(&command);
       } else {
         ProcessGenerate(&command);
       }
@@ -495,7 +660,8 @@ private:
       if (command.type == "quit") {
         break;
       }
-      if (command.type == "generate" || command.type == "eval_logits") {
+      if (command.type == "generate" || command.type == "eval_logits" ||
+          command.type == "predict_trajectory") {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         queue_.push_back(std::move(command));
         queue_cv_.notify_one();
@@ -507,6 +673,77 @@ private:
       is_cancel_requested_.store(true, std::memory_order_release);
     }
     queue_cv_.notify_one();
+  }
+
+  void ProcessPredictTrajectory(DaemonCommand *const command) {
+    if (command == nullptr) {
+      return;
+    }
+    const std::string request_id = command->id;
+    auto *const alpamayo_exec =
+        dynamic_cast<inference::alpamayo::AlpamayoExecutor *>(engine_.executor());
+    if (alpamayo_exec == nullptr) {
+      EmitLine("{\"type\":\"error\",\"id\":\"" + EscapeJson(request_id) +
+               "\",\"message\":\"active model does not support Alpamayo trajectory prediction\"}");
+      return;
+    }
+    auto &req = command->trajectory_request;
+    req.temperature = command->request.temperature;
+    req.top_p = command->request.top_p;
+    req.top_k = command->request.top_k;
+    req.seed = command->request.seed;
+    req.stream_callback = [this](const std::string &) {
+      return !is_cancel_requested_.load(std::memory_order_acquire);
+    };
+    const int32_t num_samples = std::max(1, std::min(16, command->trajectory_num_samples));
+    std::vector<inference::alpamayo::AlpamayoTrajectoryResult> candidates;
+    if (!alpamayo_exec->PredictTrajectoryMultiSample(req, num_samples, &candidates)) {
+      EmitLine("{\"type\":\"error\",\"id\":\"" + EscapeJson(request_id) + "\",\"message\":\"" +
+               EscapeJson(alpamayo_exec->error_message()) + "\"}");
+      return;
+    }
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(5) << "{\"type\":\"trajectory_done\",\"id\":\""
+        << EscapeJson(request_id) << "\",\"backend\":\""
+        << EscapeJson(candidates.empty() ? "" : candidates.front().backend_name)
+        << "\",\"gpu_memory_bytes\":"
+        << (candidates.empty() ? 0U : candidates.front().gpu_memory_bytes)
+        << ",\"candidates\":[";
+    for (size_t c = 0U; c < candidates.size(); ++c) {
+      const auto &item = candidates[c];
+      if (c > 0U) {
+        oss << ",";
+      }
+      oss << "{\"reasoning_text\":\"" << EscapeJson(item.reasoning_text)
+          << "\",\"initial_speed_mps\":" << item.initial_speed_mps
+          << ",\"initial_course_rad\":" << item.initial_course_rad
+          << ",\"vision_tokens\":" << item.vision_token_count
+          << ",\"prefill_tokens\":" << item.prefill_token_count
+          << ",\"cot_tokens\":" << item.cot_token_count
+          << ",\"vision_time_ms\":" << std::setprecision(2) << item.vision_time_ms
+          << ",\"prefill_time_ms\":" << item.prefill_time_ms
+          << ",\"cot_decode_time_ms\":" << item.cot_decode_time_ms
+          << ",\"expert_diffusion_time_ms\":" << item.expert_diffusion_time_ms
+          << ",\"total_time_ms\":" << item.total_time_ms << std::setprecision(5)
+          << ",\"waypoints\":[";
+      for (size_t w = 0U; w < item.predicted_waypoints.size(); ++w) {
+        const auto &wp = item.predicted_waypoints[w];
+        if (w > 0U) {
+          oss << ",";
+        }
+        oss << "[" << wp.xyz_m[0] << "," << wp.xyz_m[1] << "," << wp.xyz_m[2] << "]";
+      }
+      oss << "],\"sampled_actions\":[";
+      for (size_t a = 0U; a < item.sampled_actions.size(); ++a) {
+        if (a > 0U) {
+          oss << ",";
+        }
+        oss << item.sampled_actions[a];
+      }
+      oss << "]}";
+    }
+    oss << "]}";
+    EmitLine(oss.str());
   }
 
   void ProcessEvalLogits(DaemonCommand *const command) {

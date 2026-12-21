@@ -452,6 +452,18 @@ bool DFlash2Drafter::PrepareAppendPlan(const backend::DeviceView &tapped_hidden,
   return true;
 }
 
+bool DFlash2Drafter::AdvanceRingPositionOnly(const int32_t token_count) {
+  OMNI_RETURN_VAL_IF(token_count < 0, SetError("invalid DFlash2 AdvanceRingPositionOnly count"));
+  if (token_count == 0) {
+    return true;
+  }
+  ring_position_host_ += token_count;
+  OMNI_RETURN_VAL_IF(!buffers_.at("ring_position")
+                          ->CopyFromHost(&ring_position_host_, sizeof(ring_position_host_)),
+                     SetError("failed to advance DFlash2 ring position"));
+  return true;
+}
+
 bool DFlash2Drafter::AppendContext(const backend::DeviceView &tapped_hidden,
                                    const int32_t token_count) {
   OMNI_RETURN_VAL_IF(!tapped_hidden.IsValid() || token_count <= 0,

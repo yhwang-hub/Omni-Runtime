@@ -2,6 +2,8 @@
 
 本文全面阐述 **Omni-Runtime 模型效果评估体系的设计与构建原理**、**评估覆盖的能力维度与核心指标释义**、**Web 端与命令行工具使用方法**、**基于评估指标反向驱动部署与推理链路优化的方法论**，并以 **`qwen4-35b-A3B-fp8`** 为完整实战案例，详细复盘从全量评估 → 根因定位 → 三批链路优化 → 前后量化对比的全过程。
 
+> **说明**：本文重点介绍多模态大语言模型（VLM / LLM，如 Qwen3-VL / Qwen3.8 / Qwen4）的评估体系与实战案例；若需了解自动驾驶 VLA 模型（如 **Alpamayo2-Edge**）的 6 相机开环轨迹评估体系（`alpamayo_vla` / `alpamayo_vla_vqa` 预设、ModelScope NCore 真实路采数据集与轨迹回放），请参阅 [alpamayo2_edge.md](./alpamayo2_edge.md)。
+
 ---
 
 ## 一、模型效果评估体系是如何建立的
@@ -207,3 +209,11 @@ cd ~/workspace/Omni-Runtime
 | **4096 长上下文 QSA 稀疏注意力** | 硬截断局部滑窗 2048 | **Two-Stage Top-K 稀疏块检索 (`189.9 tok/s`)** | 具备跨越 2048 边界检索远距关键块能力，同时证实 WikiText-2 尾段抬升源于文章切换而非算子崩塌 |
 | **思考截断率监控** | 漏检为 `0.0%` | **精准检出并联动思考预算收敛** | 消除误报盲区，长推理稳定性可观测、可控 |
 | **全量编译 & 5 模型回归单测** | — | **147 目标编译通过 · 5/5 模型单测全 PASS** | 零回归，Qwen3-VL / Qwen3.8 NVFP4&FP8 / Qwen4 NVFP4&FP8 全绿 |
+
+---
+
+## 七、进阶实战案例：`qwen4-35b-A3B-nvfp4` 长上下文、投机解码与 GPU 采样全链路优化复盘
+
+在完成上述基础闭环后，我们进一步以 `qwen4-35b-A3B-nvfp4`（15 项基准 + 20K 性能阶梯 + 32K NIAH + 随机采样实战）为样本，推进了第二轮深度推理优化，系统定位并解决了 **10 个核心推理问题**（涵盖常驻 512-token Prefill CUDA Graph、DFlash2 滑窗裁剪、QSA Stage-1/Stage-2 向量化并行、自适应投机防负加速、连续 `recurrent_state_arena`、Vision 延迟捕获、`MoeBuildGroupMeta` 64 专家越界与 `KernelWorkspaceArena` 跨 Graph 悬空指针修复、黄金基准三方 KLD 决策、全 GPU `MaskedTopPSample` 标准投机拒绝采样与跨 Block PRNG 竞态消除、以及 `cmmmu`/`mm_star` 评估诊断），使 15 项基准总分从 `89.05%` 跃升至 **`89.88%`**、平均输出吞吐从 `47.03` 提升至 **`65.41 tok/s`（+39.1%）**、20K TTFT 从 `32.03s` 降至 **`25.76s`（-19.6%）**、20K Decode 从 `55.8` 提升至 **`73.4 tok/s`（+31.5%）**、`Temperature=0.6` 随机采样从 `46.5` 跃升至 **`105–125 tok/s`**，并将全部同源修复同步覆盖 `qwen4-35b-A3B-fp8`。
+
+完整的问题剖析、代码根因、底层原理与前后量化对比详述见 [qwen4_35b_a3b_nvfp4.md 第七章](./qwen4_35b_a3b_nvfp4.md#七评估驱动的全链路深度推理优化与问题复盘长上下文--投机解码--gpu-采样--cuda-graph-治理)。

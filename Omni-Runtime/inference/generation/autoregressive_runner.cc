@@ -143,13 +143,13 @@ bool AutoregressiveRunner::RunSpeculativeWithDrafter(
       !drafter.Append(result->prompt_token_ids.data(), result->prompt_token_ids.size()),
       (*error_message = "failed to index prompt tokens for speculative decoding", false));
   SpeculativeDraftPolicy policy;
+  NeuralSpeculativePolicy neural_policy;
   std::vector<int32_t> drafts;
   std::vector<int32_t> verify_inputs;
   std::vector<int32_t> predictions;
   int32_t current_token = first_token;
   bool has_natural_stop = false;
-  double ema_neural_accepted = 3.5;
-  int32_t neural_step_count = 0;
+  int32_t neural_cooldown_steps = 0;
   while (static_cast<int32_t>(result->generated_token_ids.size()) < request.max_new_tokens) {
     bool should_stop = false;
     OMNI_RETURN_VAL_IF(!EmitToken(current_token, vocabulary_size, end_of_sequence_id,
@@ -179,19 +179,19 @@ bool AutoregressiveRunner::RunSpeculativeWithDrafter(
       if (draft_step) {
         if (match_length >= 8 && !drafts.empty()) {
           is_copy_draft = true;
+        } else if (neural_cooldown_steps > 0) {
+          drafts.clear();
+          --neural_cooldown_steps;
         } else {
           drafts.clear();
-          int32_t target_draft = max_draft;
-          if (neural_step_count >= 4) {
-            if (ema_neural_accepted < 1.2) {
-              target_draft = std::min(max_draft, 4);
-            } else if (ema_neural_accepted < 2.2) {
-              target_draft = std::min(max_draft, 5);
-            }
+          const int32_t target_draft = neural_policy.ChooseDraftCount(max_draft);
+          if (target_draft > 0) {
+            OMNI_RETURN_VAL_IF(!draft_step(current_token, target_draft, &drafts, &draft_ms),
+                               (*error_message = "neural draft proposal failed", false));
+            result->draft_time_ms += draft_ms;
+          } else {
+            neural_cooldown_steps = 2;
           }
-          OMNI_RETURN_VAL_IF(!draft_step(current_token, target_draft, &drafts, &draft_ms),
-                             (*error_message = "neural draft proposal failed", false));
-          result->draft_time_ms += draft_ms;
         }
       } else {
         const int32_t chosen_drafts =
@@ -205,6 +205,7 @@ bool AutoregressiveRunner::RunSpeculativeWithDrafter(
       OMNI_RETURN_VAL_IF(!decode_step(&current_token, &elapsed_ms),
                          (*error_message = "decode step failed", false));
       policy.ObserveStep(1, elapsed_ms);
+      neural_policy.ObserveDecodeStep(elapsed_ms);
       result->decode_time_ms += elapsed_ms;
       ++result->decode_token_count;
       ++result->speculative_step_count;
@@ -233,8 +234,7 @@ bool AutoregressiveRunner::RunSpeculativeWithDrafter(
       policy.ObserveStep(draft_count + 1, elapsed_ms);
       policy.ObserveOutcome(match_length, draft_count, accepted);
     } else if (draft_step) {
-      ema_neural_accepted = 0.75 * ema_neural_accepted + 0.25 * static_cast<double>(accepted);
-      ++neural_step_count;
+      neural_policy.ObserveSpeculativeStep(draft_count, accepted, draft_ms + elapsed_ms);
     }
     result->decode_time_ms += draft_ms + elapsed_ms;
     result->speculative_draft_count += draft_count;

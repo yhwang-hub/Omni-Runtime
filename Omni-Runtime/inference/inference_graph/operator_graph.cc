@@ -67,7 +67,13 @@ const std::unordered_map<std::string, backend::ComputeOperation> &Operations() {
       {"MoeFp8Ffn", backend::MoeFp8Ffn{}},
       {"SharedExpertGateAdd", backend::SharedExpertGateAdd{}},
       {"QsaIndexCompress", backend::QsaIndexCompress{}},
-      {"QsaSparseAttention", backend::QsaSparseAttention{}}};
+      {"QsaSparseAttention", backend::QsaSparseAttention{}},
+      {"Relu2", backend::Relu2{}},
+      {"FourierActionEmbed", backend::FourierActionEmbed{}},
+      {"AntialiasPositionEmbedding", backend::AntialiasPositionEmbedding{}},
+      {"HwcPatchPreprocess", backend::HwcPatchPreprocess{}},
+      {"BatchedPrefixAttention", backend::BatchedPrefixAttention{}},
+      {"MaskedTopPSample", backend::MaskedTopPSample{}}};
   return operations;
 }
 
@@ -254,8 +260,32 @@ bool VisitFields(Operation *const operation, const Visitor &visitor) {
   OMNI_VISIT_FIELD(index_head_dim)
   OMNI_VISIT_FIELD(compress_ratio)
   OMNI_VISIT_FIELD(index_q_output)
+  OMNI_VISIT_FIELD(batch_count)
+  OMNI_VISIT_FIELD(prefix_key_cache)
+  OMNI_VISIT_FIELD(prefix_value_cache)
+  OMNI_VISIT_FIELD(suffix_key_cache)
+  OMNI_VISIT_FIELD(suffix_value_cache)
+  OMNI_VISIT_FIELD(prefix_length_position)
+  OMNI_VISIT_FIELD(suffix_step)
+  OMNI_VISIT_FIELD(max_prefix_tokens)
+  OMNI_VISIT_FIELD(max_suffix_tokens)
+  OMNI_VISIT_FIELD(masked_eos_id)
+  OMNI_VISIT_FIELD(mask_start_0)
+  OMNI_VISIT_FIELD(mask_end_0)
+  OMNI_VISIT_FIELD(mask_start_1)
+  OMNI_VISIT_FIELD(mask_end_1)
+  OMNI_VISIT_FIELD(sampling_params)
+  OMNI_VISIT_FIELD(seed_buffer)
   OMNI_VISIT_FIELD(index_q)
   OMNI_VISIT_FIELD(indexer_budget)
+  OMNI_VISIT_FIELD(action)
+  OMNI_VISIT_FIELD(timestep)
+  OMNI_VISIT_FIELD(num_waypoints)
+  OMNI_VISIT_FIELD(action_dim)
+  OMNI_VISIT_FIELD(num_fourier_feats)
+  OMNI_VISIT_FIELD(max_freq)
+  OMNI_VISIT_FIELD(width_pixels)
+  OMNI_VISIT_FIELD(height_pixels)
 #undef OMNI_VISIT_FIELD
   return true;
 }
@@ -337,7 +367,7 @@ bool IsOptionalField(const std::string &name, const YAML::Node &node) {
          name == "is_log_decay" || name == "block_reduction_groups" || name == "is_ggml_rope" ||
          name == "is_ggml_gelu" || name == "is_ggml_rounding" || name == "is_ggml_silu" ||
          name == "is_packed_nvfp4" || name == "is_packed_q8" || name == "is_soa_weight" ||
-         name == "is_ggml_split_k";
+         name == "is_ggml_split_k" || name == "batch_count";
 }
 
 class ComputeOperatorNode final : public graph::Node {

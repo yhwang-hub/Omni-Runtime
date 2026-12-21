@@ -64,5 +64,33 @@ private:
   std::array<double, kMatchBuckets> drafted_ema_ = {};
 };
 
+// Cost-aware adaptive draft-length policy for neural drafters (DFlash2 / DSpine).
+// Tracks unbiased per-token geometric acceptance rate q = accepted / min(k, accepted + 1)
+// alongside measured step latency T(k+1) = draft_ms + verify_ms, so draft length can both
+// shrink on high-entropy regimes AND recover immediately to full block_size on easy regimes.
+class NeuralSpeculativePolicy final {
+public:
+  static constexpr int32_t kMaxWindowTokens = PromptLookupDrafter::kMaxVerifyTokens;
+
+  NeuralSpeculativePolicy();
+
+  void Reset();
+  int32_t ChooseDraftCount(const int32_t max_draft_tokens) const;
+  void ObserveDecodeStep(const double elapsed_ms);
+  void ObserveSpeculativeStep(const int32_t drafted_count, const int32_t accepted_count,
+                              const double total_step_ms);
+
+private:
+  double EstimateStepMs(const int32_t window_tokens) const;
+  double AcceptanceProb() const;
+
+  std::array<double, kMaxWindowTokens + 1> cost_ms_ = {};
+  std::array<bool, kMaxWindowTokens + 1> has_cost_ = {};
+  double accepted_ema_ = 0.0;
+  double trials_ema_ = 0.0;
+  int32_t step_count_ = 0;
+  int32_t consecutive_zero_accepts_ = 0;
+};
+
 } // namespace inference
 } // namespace omni_runtime

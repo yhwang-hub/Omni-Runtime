@@ -31,6 +31,7 @@
 
 tmp/*
 /log
+/output/
 /record
 /zelos_map
 
