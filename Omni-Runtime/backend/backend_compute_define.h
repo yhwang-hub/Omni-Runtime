@@ -26,6 +26,44 @@ struct FlowStep final {
   DeviceView output;
 };
 
+struct Relu2 final {
+  DeviceView input;
+  uint64_t element_count;
+  DeviceView output;
+};
+
+struct FourierActionEmbed final {
+  DeviceView action;
+  float timestep;
+  int32_t num_waypoints;
+  int32_t action_dim;
+  int32_t num_fourier_feats;
+  float max_freq;
+  DeviceView output;
+};
+
+struct AntialiasPositionEmbedding final {
+  DeviceView input;
+  DeviceView position_weight;
+  int32_t grid_height;
+  int32_t grid_width;
+  int32_t position_grid_size;
+  int32_t hidden_size;
+  int32_t merge_size;
+  DeviceView output;
+  int32_t batch_count = 1;
+};
+
+struct HwcPatchPreprocess final {
+  DeviceView source;
+  int32_t width_pixels;
+  int32_t height_pixels;
+  int32_t patch_size;
+  int32_t merge_size;
+  DeviceView destination;
+  int32_t batch_count = 1;
+};
+
 struct GatedAdd final {
   DeviceView lhs;
   DeviceView rhs;
@@ -293,6 +331,7 @@ struct Attention final {
   bool is_fp16_accumulation = false;
   bool is_fp16_key_value = false;
   bool is_ggml_softmax = false;
+  int32_t batch_count = 1;
 };
 
 struct AdvanceSequence final {
@@ -789,6 +828,45 @@ struct DFlash2CandidateSelect final {
   int32_t rank;
 };
 
+struct BatchedPrefixAttention final {
+  DeviceView query;
+  DeviceView key;
+  DeviceView value;
+  DeviceView prefix_key_cache;
+  DeviceView prefix_value_cache;
+  DeviceView suffix_key_cache;
+  DeviceView suffix_value_cache;
+  DeviceView prefix_length_position;
+  DeviceView suffix_step;
+  int32_t batch_count;
+  int32_t max_prefix_tokens;
+  int32_t max_suffix_tokens;
+  int32_t query_head_count;
+  int32_t key_value_head_count;
+  int32_t head_dim;
+  DeviceView output;
+};
+
+struct MaskedTopPSample final {
+  DeviceView logits;
+  int32_t rows;
+  int32_t columns;
+  int32_t masked_eos_id;
+  int32_t mask_start_0;
+  int32_t mask_end_0;
+  int32_t mask_start_1;
+  int32_t mask_end_1;
+  DeviceView sampling_params;
+  DeviceView seed_buffer;
+  DeviceView suffix_step;
+  DeviceView positions;
+  DeviceView output;
+  int32_t top_k = 0;
+  float presence_penalty = 0.0F;
+  DeviceView present_tokens = {};
+  DeviceView draft_tokens = {};
+};
+
 using ComputeOperation =
     std::variant<Embedding, RmsNorm, LayerNorm, MultiAxisRope, StoreKvCache, Attention, Add, SwiGLU,
                  Argmax, ImagePatchPreprocess, PairedPatchEmbedding, GridPositionEmbedding, Bias,
@@ -803,7 +881,9 @@ using ComputeOperation =
                  GroupedRmsNorm, HyperConnectionSiluScale, HyperConnectionMixReduce,
                  HyperConnectionCombine, PleNgramLookup, PleGateValue, DilatedCausalConv1dAdd,
                  MoeTopkRouter, MoeNvfp4Ffn, MoeFp8Ffn, SharedExpertGateAdd, QsaIndexCompress,
-                 QsaSparseAttention, DFlashGroupedConv, DFlash2CandidateSelect>;
+                 QsaSparseAttention, DFlashGroupedConv, DFlash2CandidateSelect, Relu2,
+                 FourierActionEmbed, AntialiasPositionEmbedding, HwcPatchPreprocess,
+                 BatchedPrefixAttention, MaskedTopPSample>;
 
 struct ComputeNode final {
   ComputeOperation operation;

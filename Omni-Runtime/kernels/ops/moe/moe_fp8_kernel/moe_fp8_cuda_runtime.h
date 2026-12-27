@@ -51,7 +51,6 @@ public:
     OMNI_RETURN_VAL_IF(!Validate(args), false);
     const char *const kHeader = "kernels/ops/moe/moe_fp8_kernel/moe_fp8_kernel.cuh";
     constexpr uint32_t kWarpsPerBlock = 8U;
-    const uint64_t io_count = static_cast<uint64_t>(args.token_count) * args.hidden_size;
     const uint32_t phase1_y =
         static_cast<uint32_t>((args.intermediate_size + kWarpsPerBlock - 1U) / kWarpsPerBlock);
     const uint32_t phase2_y =
@@ -113,29 +112,27 @@ public:
       }
     }
 
-    // M > 8: Expert-grouped Prefill (native FP8 Tensor Core MMA for M >= 32, streaming otherwise).
+    // M > 8: Expert-grouped Prefill (native FP8 Tensor Core MMA for M >= 64, streaming otherwise).
     const bool is_prefill_grouped = args.token_count > 8 && args.expert_count <= 512 &&
                                     args.token_count * args.top_k <= 8192;
     if (is_prefill_grouped) {
       backend::DeviceView prefill_meta;
-      backend::DeviceView prefill_accum;
       auto &arena = api::KernelWorkspaceArena::DefaultCudaArena();
-      if (arena.AcquireWorkspace("moe_fp8_prefill_meta", 71680U, &prefill_meta) &&
-          arena.AcquireWorkspace("moe_fp8_accum", io_count * sizeof(float), &prefill_accum)) {
+      const uint64_t alloc_tokens = static_cast<uint64_t>(std::max(512, args.token_count));
+      const uint64_t alloc_io_count = alloc_tokens * static_cast<uint64_t>(args.hidden_size);
+      if (arena.AcquireWorkspace("moe_fp8_prefill_meta", 71680U, &prefill_meta)) {
         const int32_t total_pairs = args.token_count * args.top_k;
         const uint32_t pair_blocks = static_cast<uint32_t>((total_pairs + 255) / 256);
-        const uint32_t out_blocks = static_cast<uint32_t>(
-            (std::max<uint64_t>(io_count, static_cast<uint64_t>(args.expert_count)) + 255ULL) /
-            256ULL);
+        const uint32_t exp_blocks = static_cast<uint32_t>((args.expert_count + 255) / 256);
         OMNI_RETURN_VAL_IF(
             !CudaKernelRuntime::CompileAndLaunch(
                 "backend_MoeFp8PrefillPrepare",
                 CudaKernelRuntime::MakeKernelSource<T>(
                     kHeader, "omni_runtime::kernels::moe_fp8_kernel::MoeFp8PrefillPrepareImpl"),
-                backend::KernelLaunchConfig{.grid_dim = {out_blocks, 1U, 1U},
+                backend::KernelLaunchConfig{.grid_dim = {exp_blocks, 1U, 1U},
                                             .block_dim = {256U, 1U, 1U},
                                             .shared_memory_bytes = 0U},
-                prefill_meta.data, args.expert_count, prefill_accum.data, io_count) ||
+                prefill_meta.data, args.expert_count) ||
                 !CudaKernelRuntime::CompileAndLaunch(
                     "backend_MoeFp8PrefillCountAndRank",
                     CudaKernelRuntime::MakeKernelSource<T>(
@@ -168,21 +165,26 @@ public:
 
         const bool use_tensor_mma = args.token_count >= 64 && CudaKernelRuntime::HasTensorMma();
         if (use_tensor_mma) {
-          const size_t act_fp8_bytes = io_count * sizeof(uint8_t);
+          const uint64_t alloc_pairs = alloc_tokens * static_cast<uint64_t>(args.top_k);
+          const size_t act_fp8_bytes = alloc_io_count * sizeof(uint8_t);
           const size_t act_scale_bytes =
-              static_cast<size_t>(args.token_count) * (args.hidden_size / 128) * sizeof(float);
+              static_cast<size_t>(alloc_tokens) * (args.hidden_size / 128) * sizeof(float);
           const size_t inter_fp8_bytes =
-              static_cast<size_t>(total_pairs) * args.intermediate_size * sizeof(uint8_t);
-          const size_t inter_scale_bytes = static_cast<size_t>(total_pairs) *
+              static_cast<size_t>(alloc_pairs) * args.intermediate_size * sizeof(uint8_t);
+          const size_t inter_scale_bytes = static_cast<size_t>(alloc_pairs) *
                                            (args.intermediate_size / 128) * sizeof(float);
+          const size_t down_slots_bytes =
+              static_cast<size_t>(alloc_pairs) * args.hidden_size * sizeof(float);
           backend::DeviceView act_fp8;
           backend::DeviceView act_scales;
           backend::DeviceView inter_fp8;
           backend::DeviceView inter_scales;
+          backend::DeviceView prefill_slots;
           if (arena.AcquireWorkspace("moe_fp8_act_q", act_fp8_bytes, &act_fp8) &&
               arena.AcquireWorkspace("moe_fp8_act_s", act_scale_bytes, &act_scales) &&
               arena.AcquireWorkspace("moe_fp8_inter_q", inter_fp8_bytes, &inter_fp8) &&
-              arena.AcquireWorkspace("moe_fp8_inter_s", inter_scale_bytes, &inter_scales)) {
+              arena.AcquireWorkspace("moe_fp8_inter_s", inter_scale_bytes, &inter_scales) &&
+              arena.AcquireWorkspace("moe_fp8_prefill_slots", down_slots_bytes, &prefill_slots)) {
             const bool is_gu_aligned =
                 ((reinterpret_cast<uintptr_t>(
                       backend::cuda_internal::CudaAddress<uint8_t>(args.gate_weight)) |
@@ -265,19 +267,19 @@ public:
                         backend::cuda_internal::CudaAddress<float>(args.expert_weights),
                         backend::cuda_internal::CudaAddress<uint8_t>(args.down_weight),
                         backend::cuda_internal::CudaAddress<float>(args.down_scales), args.top_k,
-                        args.hidden_size, args.intermediate_size, prefill_accum.data) ||
+                        args.hidden_size, args.intermediate_size, prefill_slots.data) ||
                     !CudaKernelRuntime::CompileAndLaunch(
-                        "backend_MoeFp8FinalizeOutput",
+                        "backend_MoeFp8ReducePrefillSlots",
                         CudaKernelRuntime::MakeKernelSource<T>(
                             kHeader,
-                            "omni_runtime::kernels::moe_fp8_kernel::MoeFp8FinalizeOutputImpl"),
+                            "omni_runtime::kernels::moe_fp8_kernel::MoeFp8ReducePrefillSlotsImpl"),
                         backend::KernelLaunchConfig{
-                            .grid_dim = {static_cast<uint32_t>((io_count + 255ULL) / 256ULL), 1U,
-                                         1U},
+                            .grid_dim = {static_cast<uint32_t>((args.hidden_size + 255) / 256),
+                                         static_cast<uint32_t>(args.token_count), 1U},
                             .block_dim = {256U, 1U, 1U},
                             .shared_memory_bytes = 0U},
-                        static_cast<const void *>(prefill_accum.data), io_count,
-                        backend::cuda_internal::CudaAddress<T>(args.output)),
+                        static_cast<const void *>(prefill_slots.data), args.token_count, args.top_k,
+                        args.hidden_size, backend::cuda_internal::CudaAddress<T>(args.output)),
                 false);
             return true;
           }

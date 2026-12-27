@@ -80,12 +80,16 @@ __device__ __forceinline__ float Dot16Scalar(const T *const x_ptr, const float *
       const uint4 v1 = *reinterpret_cast<const uint4 *>(x_ptr + 8);
       const __nv_bfloat162 *const a = reinterpret_cast<const __nv_bfloat162 *>(&v0);
       const __nv_bfloat162 *const b = reinterpret_cast<const __nv_bfloat162 *>(&v1);
+      // Match M=1 MoeFp8GateUpSwiGLUImpl linear FMA order (0..7 then 8..15) bit-for-bit.
 #pragma unroll
       for (int32_t i = 0; i < 4; ++i) {
         const float2 f0 = __bfloat1622float2(a[i]);
-        const float2 f1 = __bfloat1622float2(b[i]);
         acc = fmaf(f0.x, w_vals[i * 2], acc);
         acc = fmaf(f0.y, w_vals[i * 2 + 1], acc);
+      }
+#pragma unroll
+      for (int32_t i = 0; i < 4; ++i) {
+        const float2 f1 = __bfloat1622float2(b[i]);
         acc = fmaf(f1.x, w_vals[8 + i * 2], acc);
         acc = fmaf(f1.y, w_vals[8 + i * 2 + 1], acc);
       }
@@ -100,9 +104,12 @@ __device__ __forceinline__ float Dot16Scalar(const T *const x_ptr, const float *
 #pragma unroll
       for (int32_t i = 0; i < 4; ++i) {
         const float2 f0 = __half22float2(a[i]);
-        const float2 f1 = __half22float2(b[i]);
         acc = fmaf(f0.x, w_vals[i * 2], acc);
         acc = fmaf(f0.y, w_vals[i * 2 + 1], acc);
+      }
+#pragma unroll
+      for (int32_t i = 0; i < 4; ++i) {
+        const float2 f1 = __half22float2(b[i]);
         acc = fmaf(f1.x, w_vals[8 + i * 2], acc);
         acc = fmaf(f1.y, w_vals[8 + i * 2 + 1], acc);
       }
@@ -496,14 +503,20 @@ __global__ void MoeFp8BuildGroupMetaImpl(const int32_t *const __restrict__ exper
   }
   __syncthreads();
 
+  // Note: blockDim.x is 64 (tid in 0..63), so tid == 64 never runs when unique_count == 64;
+  // write the sentinel group_offsets[unique_count] = total_pairs explicitly from tid == 0.
   const int32_t unique_count = s_unique_count;
-  if (tid <= unique_count) {
+  if (tid < unique_count) {
     int32_t off = 0;
     for (int32_t u = 0; u < tid; ++u) {
       off += static_cast<int32_t>(s_counts[u]);
     }
     s_offsets[tid] = static_cast<uint8_t>(off);
     meta->group_offsets[tid] = static_cast<uint8_t>(off);
+  }
+  if (tid == 0) {
+    s_offsets[unique_count] = static_cast<uint8_t>(total_pairs);
+    meta->group_offsets[unique_count] = static_cast<uint8_t>(total_pairs);
   }
   __syncthreads();
 
@@ -553,72 +566,74 @@ __global__ __launch_bounds__(256) void MoeFp8GroupedGateUpSwiGLUImpl(
   const int32_t warp_blk = lane >> 3;
   const int32_t lane_in_blk = lane & 7;
 
-  int32_t pairs[8];
-  int32_t tokens[8];
-  float gate_acc[8] = {};
-  float up_acc[8] = {};
-  const int32_t capped = match_count <= 8 ? match_count : 8;
-  for (int32_t m = 0; m < capped; ++m) {
-    pairs[m] = static_cast<int32_t>(meta->sorted_pairs[begin + m]);
-    tokens[m] = pairs[m] / top_k;
-  }
-
-  if (g_aligned && u_aligned && warp_blk < k_blocks) {
-    int32_t cur_first = (warp_blk << 7) + (lane_in_blk << 4);
-    uint4 cur_g = LoadStreamingU128(g_row + cur_first);
-    uint4 cur_u = LoadStreamingU128(u_row + cur_first);
-    for (int32_t b = warp_blk; b < k_blocks; b += 4) {
-      uint4 next_g;
-      uint4 next_u;
-      if (b + 4 < k_blocks) {
-        const int32_t next_first = ((b + 4) << 7) + (lane_in_blk << 4);
-        next_g = LoadStreamingU128(g_row + next_first);
-        next_u = LoadStreamingU128(u_row + next_first);
-      }
-      float gw[16];
-      float uw[16];
-      DecodeFp8E4M3x4(cur_g.x, gw);
-      DecodeFp8E4M3x4(cur_g.y, gw + 4);
-      DecodeFp8E4M3x4(cur_g.z, gw + 8);
-      DecodeFp8E4M3x4(cur_g.w, gw + 12);
-      DecodeFp8E4M3x4(cur_u.x, uw);
-      DecodeFp8E4M3x4(cur_u.y, uw + 4);
-      DecodeFp8E4M3x4(cur_u.z, uw + 8);
-      DecodeFp8E4M3x4(cur_u.w, uw + 12);
-      const float g_scale = gate_scales[scale_base + b];
-      const float u_scale = up_scales[scale_base + b];
-      for (int32_t m = 0; m < capped; ++m) {
-        const T *const x_ptr = input + static_cast<uint64_t>(tokens[m]) * hidden_size + cur_first;
-        gate_acc[m] = fmaf(Dot16Scalar(x_ptr, gw), g_scale, gate_acc[m]);
-        up_acc[m] = fmaf(Dot16Scalar(x_ptr, uw), u_scale, up_acc[m]);
-      }
-      cur_g = next_g;
-      cur_u = next_u;
-      cur_first += 512;
+  for (int32_t chunk_begin = begin; chunk_begin < end; chunk_begin += 8) {
+    const int32_t capped = (end - chunk_begin) <= 8 ? (end - chunk_begin) : 8;
+    int32_t pairs[8];
+    int32_t tokens[8];
+    float gate_acc[8] = {};
+    float up_acc[8] = {};
+    for (int32_t m = 0; m < capped; ++m) {
+      pairs[m] = static_cast<int32_t>(meta->sorted_pairs[chunk_begin + m]);
+      tokens[m] = pairs[m] / top_k;
     }
-  } else {
-    for (int32_t b = warp_blk; b < k_blocks; b += 4) {
-      const int32_t first = (b << 7) + (lane_in_blk << 4);
-      float gw[16];
-      float uw[16];
-      Load16Fp8AsFloat(g_row + first, g_aligned, gw);
-      Load16Fp8AsFloat(u_row + first, u_aligned, uw);
-      const float g_scale = gate_scales[scale_base + b];
-      const float u_scale = up_scales[scale_base + b];
-      for (int32_t m = 0; m < capped; ++m) {
-        const T *const x_ptr = input + static_cast<uint64_t>(tokens[m]) * hidden_size + first;
-        gate_acc[m] = fmaf(Dot16Scalar(x_ptr, gw), g_scale, gate_acc[m]);
-        up_acc[m] = fmaf(Dot16Scalar(x_ptr, uw), u_scale, up_acc[m]);
+
+    if (g_aligned && u_aligned && warp_blk < k_blocks) {
+      int32_t cur_first = (warp_blk << 7) + (lane_in_blk << 4);
+      uint4 cur_g = LoadStreamingU128(g_row + cur_first);
+      uint4 cur_u = LoadStreamingU128(u_row + cur_first);
+      for (int32_t b = warp_blk; b < k_blocks; b += 4) {
+        uint4 next_g;
+        uint4 next_u;
+        if (b + 4 < k_blocks) {
+          const int32_t next_first = ((b + 4) << 7) + (lane_in_blk << 4);
+          next_g = LoadStreamingU128(g_row + next_first);
+          next_u = LoadStreamingU128(u_row + next_first);
+        }
+        float gw[16];
+        float uw[16];
+        DecodeFp8E4M3x4(cur_g.x, gw);
+        DecodeFp8E4M3x4(cur_g.y, gw + 4);
+        DecodeFp8E4M3x4(cur_g.z, gw + 8);
+        DecodeFp8E4M3x4(cur_g.w, gw + 12);
+        DecodeFp8E4M3x4(cur_u.x, uw);
+        DecodeFp8E4M3x4(cur_u.y, uw + 4);
+        DecodeFp8E4M3x4(cur_u.z, uw + 8);
+        DecodeFp8E4M3x4(cur_u.w, uw + 12);
+        const float g_scale = gate_scales[scale_base + b];
+        const float u_scale = up_scales[scale_base + b];
+        for (int32_t m = 0; m < capped; ++m) {
+          const T *const x_ptr = input + static_cast<uint64_t>(tokens[m]) * hidden_size + cur_first;
+          gate_acc[m] = fmaf(Dot16Scalar(x_ptr, gw), g_scale, gate_acc[m]);
+          up_acc[m] = fmaf(Dot16Scalar(x_ptr, uw), u_scale, up_acc[m]);
+        }
+        cur_g = next_g;
+        cur_u = next_u;
+        cur_first += 512;
+      }
+    } else {
+      for (int32_t b = warp_blk; b < k_blocks; b += 4) {
+        const int32_t first = (b << 7) + (lane_in_blk << 4);
+        float gw[16];
+        float uw[16];
+        Load16Fp8AsFloat(g_row + first, g_aligned, gw);
+        Load16Fp8AsFloat(u_row + first, u_aligned, uw);
+        const float g_scale = gate_scales[scale_base + b];
+        const float u_scale = up_scales[scale_base + b];
+        for (int32_t m = 0; m < capped; ++m) {
+          const T *const x_ptr = input + static_cast<uint64_t>(tokens[m]) * hidden_size + first;
+          gate_acc[m] = fmaf(Dot16Scalar(x_ptr, gw), g_scale, gate_acc[m]);
+          up_acc[m] = fmaf(Dot16Scalar(x_ptr, uw), u_scale, up_acc[m]);
+        }
       }
     }
-  }
 
-  for (int32_t m = 0; m < capped; ++m) {
-    const float g = WarpReduceSumFull(gate_acc[m]);
-    const float u = WarpReduceSumFull(up_acc[m]);
-    if (lane == 0) {
-      const float silu_g = __fdividef(g, 1.0F + __expf(-g));
-      intermediate[static_cast<uint64_t>(pairs[m]) * intermediate_size + row] = silu_g * u;
+    for (int32_t m = 0; m < capped; ++m) {
+      const float g = WarpReduceSumFull(gate_acc[m]);
+      const float u = WarpReduceSumFull(up_acc[m]);
+      if (lane == 0) {
+        const float silu_g = __fdividef(g, 1.0F + __expf(-g));
+        intermediate[static_cast<uint64_t>(pairs[m]) * intermediate_size + row] = silu_g * u;
+      }
     }
   }
 }
@@ -635,15 +650,11 @@ struct MoeFp8PrefillMeta final {
 
 template <typename T>
 __global__ void MoeFp8PrefillPrepareImpl(MoeFp8PrefillMeta *const __restrict__ meta,
-                                         const int32_t expert_count,
-                                         float *const __restrict__ output_accum,
-                                         const uint64_t output_elements) {
-  const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx < static_cast<uint64_t>(expert_count)) {
+                                         const int32_t expert_count) {
+  const int32_t idx = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) +
+                      static_cast<int32_t>(threadIdx.x);
+  if (idx < expert_count) {
     meta->expert_counts[idx] = 0;
-  }
-  if (idx < output_elements) {
-    output_accum[idx] = 0.0F;
   }
 }
 
@@ -890,7 +901,8 @@ __global__ __launch_bounds__(128) void MoeFp8PrefillTensorGateUpSwiGLUImpl(
   }
 }
 
-// Native FP8 Tensor Core Prefill Down + router-weighted atomic accumulation:
+// Native FP8 Tensor Core Prefill Down writing lock-free per-(token, k) weighted slots
+// (eliminates cross-SM atomicAdd contention and guarantees 100% bit-exact determinism).
 // Grid: (hidden_size / 64, expert_count, 1), Block: (128, 1, 1) (4 warps, 16x64 tile).
 template <typename T, int32_t kIsAligned>
 __global__ __launch_bounds__(128) void MoeFp8PrefillTensorDownImpl(
@@ -898,7 +910,7 @@ __global__ __launch_bounds__(128) void MoeFp8PrefillTensorDownImpl(
     const MoeFp8PrefillMeta *const __restrict__ meta,
     const float *const __restrict__ expert_weights, const uint8_t *const __restrict__ down_weight,
     const float *const __restrict__ down_scales, const int32_t top_k, const int32_t hidden_size,
-    const int32_t intermediate_size, float *const __restrict__ output_accum) {
+    const int32_t intermediate_size, float *const __restrict__ down_slots) {
   const int32_t expert = static_cast<int32_t>(blockIdx.y);
   const int32_t begin = meta->expert_offsets[expert];
   const int32_t end = meta->expert_offsets[expert + 1];
@@ -1016,24 +1028,20 @@ __global__ __launch_bounds__(128) void MoeFp8PrefillTensorDownImpl(
       }
     }
 
-    const int32_t tok0 = pair0 / top_k;
-    const int32_t tok1 = pair1 / top_k;
     const float rw0 = s_router_w[r0];
     const float rw1 = s_router_w[r1];
 #pragma unroll
     for (int32_t tn = 0; tn < 2; ++tn) {
       const int32_t c0 = col_start + warp_col_base + tn * 8 + ((lane & 3) << 1);
       if (r0 < m_count && c0 + 1 < hidden_size) {
-        atomicAdd(&output_accum[static_cast<uint64_t>(tok0) * hidden_size + c0],
-                  rw0 * final_acc[tn][0]);
-        atomicAdd(&output_accum[static_cast<uint64_t>(tok0) * hidden_size + c0 + 1],
-                  rw0 * final_acc[tn][1]);
+        const uint64_t dst0 = static_cast<uint64_t>(pair0) * hidden_size + c0;
+        down_slots[dst0] = rw0 * final_acc[tn][0];
+        down_slots[dst0 + 1] = rw0 * final_acc[tn][1];
       }
       if (r1 < m_count && c0 + 1 < hidden_size) {
-        atomicAdd(&output_accum[static_cast<uint64_t>(tok1) * hidden_size + c0],
-                  rw1 * final_acc[tn][2]);
-        atomicAdd(&output_accum[static_cast<uint64_t>(tok1) * hidden_size + c0 + 1],
-                  rw1 * final_acc[tn][3]);
+        const uint64_t dst1 = static_cast<uint64_t>(pair1) * hidden_size + c0;
+        down_slots[dst1] = rw1 * final_acc[tn][2];
+        down_slots[dst1 + 1] = rw1 * final_acc[tn][3];
       }
     }
     __syncthreads();
@@ -1108,14 +1116,25 @@ __global__ __launch_bounds__(256) void MoeFp8PrefillStreamGateUpSwiGLUImpl(
   }
 }
 
+// Deterministic top_k slot reduction (fixed k = 0..top_k-1 order) replacing atomicAdd + finalize.
+// Grid: ((hidden_size + 255) / 256, token_count, 1), Block: (256, 1, 1).
 template <typename T>
-__global__ void MoeFp8FinalizeOutputImpl(const float *const __restrict__ output_accum,
-                                         const uint64_t output_elements,
-                                         T *const __restrict__ output) {
-  const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx < output_elements) {
-    output[idx] = FromFloat<T>(output_accum[idx]);
+__global__ void MoeFp8ReducePrefillSlotsImpl(const float *const __restrict__ down_slots,
+                                             const int32_t token_count, const int32_t top_k,
+                                             const int32_t hidden_size,
+                                             T *const __restrict__ output) {
+  const int32_t col =
+      static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) + threadIdx.x;
+  const int32_t token = static_cast<int32_t>(blockIdx.y);
+  if (token >= token_count || col >= hidden_size) {
+    return;
   }
+  const uint64_t base_pair = static_cast<uint64_t>(token) * top_k;
+  float sum = 0.0F;
+  for (int32_t k = 0; k < top_k; ++k) {
+    sum += down_slots[(base_pair + static_cast<uint64_t>(k)) * hidden_size + col];
+  }
+  output[static_cast<uint64_t>(token) * hidden_size + col] = FromFloat<T>(sum);
 }
 
 } // namespace moe_fp8_kernel

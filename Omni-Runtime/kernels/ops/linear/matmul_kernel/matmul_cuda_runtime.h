@@ -93,8 +93,10 @@ public:
     constexpr const char *kEntry = "omni_runtime::kernels::matmul_kernel::ParallelGemvImpl";
     std::string source;
     if (is_vectorized && sizeof(T) == 2U && CudaKernelRuntime::HasSm120() &&
-        (first.inner == 4096 || first.inner == 12288)) {
-      source = first.inner == 4096
+        (first.inner == 2048 || first.inner == 4096 || first.inner == 12288)) {
+      source = first.inner == 2048
+                   ? CudaKernelRuntime::MakeKernelSource<T, true, 2048>(kSource, kEntry)
+               : first.inner == 4096
                    ? CudaKernelRuntime::MakeKernelSource<T, true, 4096>(kSource, kEntry)
                    : CudaKernelRuntime::MakeKernelSource<T, true, 12288>(kSource, kEntry);
     } else {
@@ -182,12 +184,20 @@ public:
               return BlackwellGemvKernelRuntime<T, 2048>::CompileAndLaunch(tag, args.lhs, args.rhs,
                                                                            args.columns,
                                                                            args.output);
+            case 3840:
+              return BlackwellGemvKernelRuntime<T, 3840>::CompileAndLaunch(tag, args.lhs, args.rhs,
+                                                                           args.columns,
+                                                                           args.output);
             case 4096:
               return BlackwellGemvKernelRuntime<T, 4096>::CompileAndLaunch(tag, args.lhs, args.rhs,
                                                                            args.columns,
                                                                            args.output);
             case 8192:
               return BlackwellGemvKernelRuntime<T, 8192>::CompileAndLaunch(tag, args.lhs, args.rhs,
+                                                                           args.columns,
+                                                                           args.output);
+            case 9216:
+              return BlackwellGemvKernelRuntime<T, 9216>::CompileAndLaunch(tag, args.lhs, args.rhs,
                                                                            args.columns,
                                                                            args.output);
             case 12288:

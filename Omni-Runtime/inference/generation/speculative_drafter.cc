@@ -273,5 +273,146 @@ void SpeculativeDraftPolicy::ObserveOutcome(const int32_t match_length, const in
   drafted_ema_[bucket] = drafted_ema_[bucket] * kDecay + static_cast<double>(drafted_count);
 }
 
+NeuralSpeculativePolicy::NeuralSpeculativePolicy() {
+  Reset();
+}
+
+void NeuralSpeculativePolicy::Reset() {
+  cost_ms_.fill(0.0);
+  has_cost_.fill(false);
+  // Optimistic prior (q = 0.72) so initial steps start at full block_size before adapting.
+  constexpr double kPriorWeight = 4.0;
+  accepted_ema_ = 0.72 * kPriorWeight;
+  trials_ema_ = kPriorWeight;
+  step_count_ = 0;
+  consecutive_zero_accepts_ = 0;
+}
+
+double NeuralSpeculativePolicy::AcceptanceProb() const {
+  if (trials_ema_ <= 0.0) {
+    return 0.72;
+  }
+  return std::clamp(accepted_ema_ / trials_ema_, 0.05, 0.96);
+}
+
+double NeuralSpeculativePolicy::EstimateStepMs(const int32_t window_tokens) const {
+  const int32_t w = std::clamp(window_tokens, 1, kMaxWindowTokens);
+  if (has_cost_[static_cast<size_t>(w)]) {
+    return cost_ms_[static_cast<size_t>(w)];
+  }
+  // Linearly interpolate between nearest observed lower and upper window sizes when available.
+  int32_t lo = -1;
+  int32_t hi = -1;
+  for (int32_t i = w - 1; i >= 1; --i) {
+    if (has_cost_[static_cast<size_t>(i)]) {
+      lo = i;
+      break;
+    }
+  }
+  for (int32_t i = w + 1; i <= kMaxWindowTokens; ++i) {
+    if (has_cost_[static_cast<size_t>(i)]) {
+      hi = i;
+      break;
+    }
+  }
+  if (lo > 0 && hi > 0) {
+    const double t = static_cast<double>(w - lo) / static_cast<double>(hi - lo);
+    return cost_ms_[static_cast<size_t>(lo)] * (1.0 - t) + cost_ms_[static_cast<size_t>(hi)] * t;
+  }
+  // Fallback slope prior calibrated for 256-expert MoE verify on GB10:
+  // relative to M=1 decode (1.0): draft (~0.26) + per-token unique-expert bandwidth (~0.14*(w-1)).
+  const auto prior_factor = [](const int32_t win) -> double {
+    return win <= 1 ? 1.0 : (1.26 + 0.14 * static_cast<double>(win - 1));
+  };
+  const int32_t anchor = lo > 0 ? lo : hi;
+  if (anchor > 0) {
+    return cost_ms_[static_cast<size_t>(anchor)] * (prior_factor(w) / prior_factor(anchor));
+  }
+  return prior_factor(w);
+}
+
+int32_t NeuralSpeculativePolicy::ChooseDraftCount(const int32_t max_draft_tokens) const {
+  const int32_t limit = std::min(max_draft_tokens, PromptLookupDrafter::kMaxDraftTokens);
+  if (limit <= 0) {
+    return 0;
+  }
+  if (step_count_ < 3) {
+    return limit;
+  }
+  const double q = AcceptanceProb();
+  // If we hit repeated zero-accepts and q is very low, return 0 to trigger a short M=1 fallback.
+  if (consecutive_zero_accepts_ >= 3 && q < 0.22) {
+    return 0;
+  }
+  // Restrict neural drafting to 3 discrete buckets {2, 4, limit} to avoid cold CUDA Graph capture
+  // thrashing across intermediate widths while keeping cost estimates well-sampled.
+  const std::array<int32_t, 3> candidates = {std::min(limit, 2), std::min(limit, 4), limit};
+  const double base_rate = 1.0 / EstimateStepMs(1);
+  double best_rate = has_cost_[1] ? base_rate : 0.0;
+  int32_t best_k = has_cost_[1] ? 0 : candidates[1];
+  for (const int32_t k : candidates) {
+    if (k <= 0) {
+      continue;
+    }
+    double expected_tokens = 1.0;
+    double q_power = 1.0;
+    for (int32_t j = 1; j <= k; ++j) {
+      q_power *= q;
+      expected_tokens += q_power;
+    }
+    const double rate = expected_tokens / EstimateStepMs(k + 1);
+    if (rate > best_rate) {
+      best_rate = rate;
+      best_k = k;
+    }
+  }
+  return best_k;
+}
+
+void NeuralSpeculativePolicy::ObserveDecodeStep(const double elapsed_ms) {
+  if (elapsed_ms <= 0.0) {
+    return;
+  }
+  if (!has_cost_[1]) {
+    cost_ms_[1] = elapsed_ms;
+    has_cost_[1] = true;
+  } else {
+    cost_ms_[1] = 0.8 * cost_ms_[1] + 0.2 * elapsed_ms;
+  }
+  // Reset streak after cooldown so we re-probe speculative drafting cleanly.
+  consecutive_zero_accepts_ = 0;
+}
+
+void NeuralSpeculativePolicy::ObserveSpeculativeStep(const int32_t drafted_count,
+                                                     const int32_t accepted_count,
+                                                     const double total_step_ms) {
+  if (drafted_count <= 0) {
+    return;
+  }
+  const int32_t clamped_acc = std::clamp(accepted_count, 0, drafted_count);
+  const int32_t window = std::clamp(drafted_count + 1, 2, kMaxWindowTokens);
+  if (total_step_ms > 0.0) {
+    const size_t idx = static_cast<size_t>(window);
+    if (!has_cost_[idx]) {
+      cost_ms_[idx] = total_step_ms;
+      has_cost_[idx] = true;
+    } else {
+      cost_ms_[idx] = 0.8 * cost_ms_[idx] + 0.2 * total_step_ms;
+    }
+  }
+  // Unbiased geometric trial count: if accepted < drafted, we observed `accepted` successes
+  // followed by 1 rejection; if accepted == drafted, all `drafted` trials succeeded.
+  const int32_t trials = std::min(drafted_count, clamped_acc + 1);
+  constexpr double kDecay = 0.82;
+  accepted_ema_ = accepted_ema_ * kDecay + static_cast<double>(clamped_acc);
+  trials_ema_ = trials_ema_ * kDecay + static_cast<double>(trials);
+  ++step_count_;
+  if (clamped_acc == 0) {
+    ++consecutive_zero_accepts_;
+  } else {
+    consecutive_zero_accepts_ = 0;
+  }
+}
+
 } // namespace inference
 } // namespace omni_runtime

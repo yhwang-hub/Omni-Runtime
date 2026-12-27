@@ -1,5 +1,6 @@
 #include "Omni-Runtime/kernels/backends/opencl/opencl_register_helper.h"
 
+#include "Omni-Runtime/kernels/ops/attention/batched_prefix_attention_kernel/batched_prefix_attention_opencl_runtime.h"
 #include "Omni-Runtime/kernels/ops/attention/gated_attention_kernel/gated_attention_opencl_runtime.h"
 #include "Omni-Runtime/kernels/ops/attention/gqa_attention_kernel/gqa_attention_opencl_runtime.h"
 #include "Omni-Runtime/kernels/ops/attention/mha_kernel/mha_opencl_runtime.h"
@@ -18,6 +19,8 @@ namespace opencl_backend {
 bool RegisterOpenCLAttentionLinearOps() {
   using api::OpFamily;
   return RegisterTypedOpenCLOp<backend::Attention>("Attention", OpFamily::kAttention) &&
+         RegisterTypedOpenCLOp<backend::BatchedPrefixAttention>("BatchedPrefixAttention",
+                                                                OpFamily::kAttention) &&
          RegisterTypedOpenCLOp<backend::MultiHeadAttention>("MultiHeadAttention",
                                                             OpFamily::kAttention) &&
          RegisterTypedOpenCLOp<backend::SplitGatedQuery>("SplitGatedQuery",

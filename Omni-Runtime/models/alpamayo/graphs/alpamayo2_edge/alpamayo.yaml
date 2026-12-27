@@ -1,0 +1,755 @@
+# Alpamayo2-Edge operator graph (Cosmos3-Edge VLM + Flow-Matching Action Expert):
+# - 27-layer BF16 SigLIP2 vision encoder (HWC block-major patches, antialiased bilinear pos embed,
+#   non-causal MHA head_dim=72, approximate tanh GELU) + pre-shuffle LayerNorm 2x2 projector (exact GELU)
+# - 28-layer BF16 Cosmos3-Edge language backbone (GQA 16Q/8KV head_dim=128, interleaved M-RoPE [24,20,20],
+#   Nemotron Squared-ReLU MLP)
+# - 28-layer BF16 Action Expert (FourierEncoderV2 + SiLU/RMSNorm/LayerNorm MLP, shared VLM KV cache
+#   non-causal GQA attention, Squared-ReLU MLP, Euler flow-matching step)
+backend: cuda
+
+vision:
+  - op: HwcPatchPreprocess
+    source: vision_source
+    width_pixels: resized_width
+    height_pixels: resized_height
+    patch_size: patch_size
+    merge_size: merge_size
+    batch_count: v_batch
+    destination: vision_patches
+
+  - op: Linear
+    input: vision_patches
+    weight: v.patch_embd.weight
+    bias: v.patch_embd.bias
+    is_float_bias: false
+    rows: v_tokens
+    inner: v_patch_dim
+    columns: v_hidden
+    output: vision_patch_embedding
+
+  - op: AntialiasPositionEmbedding
+    input: vision_patch_embedding
+    position_weight: v.position_embd.weight
+    grid_height: grid_height
+    grid_width: grid_width
+    position_grid_size: position_grid_size
+    hidden_size: v_hidden
+    merge_size: merge_size
+    batch_count: v_batch
+    output: vision_hidden
+
+  - repeat: vision_layers
+    as: vision_layer
+    body:
+      - op: LayerNorm
+        input: vision_hidden
+        weight: "v.blk.{vision_layer}.ln1.weight"
+        bias: "v.blk.{vision_layer}.ln1.bias"
+        rows: v_tokens
+        hidden_size: v_hidden
+        epsilon: v_epsilon
+        output: vision_normalized
+
+      - parallel:
+          - op: Linear
+            input: vision_normalized
+            weight: "v.blk.{vision_layer}.attn_q.weight"
+            bias: "v.blk.{vision_layer}.attn_q.bias"
+            is_float_bias: false
+            rows: v_tokens
+            inner: v_hidden
+            columns: v_hidden
+            output: vision_query
+
+          - op: Linear
+            input: vision_normalized
+            weight: "v.blk.{vision_layer}.attn_k.weight"
+            bias: "v.blk.{vision_layer}.attn_k.bias"
+            is_float_bias: false
+            rows: v_tokens
+            inner: v_hidden
+            columns: v_hidden
+            output: vision_key
+
+          - op: Linear
+            input: vision_normalized
+            weight: "v.blk.{vision_layer}.attn_v.weight"
+            bias: "v.blk.{vision_layer}.attn_v.bias"
+            is_float_bias: false
+            rows: v_tokens
+            inner: v_hidden
+            columns: v_hidden
+            output: vision_value
+
+      - op: Attention
+        query: vision_query
+        key_cache: vision_key
+        value_cache: vision_value
+        query_token_count: v_frame_tokens
+        query_head_count: v_heads
+        key_value_head_count: v_heads
+        cached_token_count: v_frame_tokens
+        start_position: 0
+        head_dim: v_head_size
+        is_causal: false
+        batch_count: v_batch
+        output: vision_attention
+
+      - op: Linear
+        input: vision_attention
+        weight: "v.blk.{vision_layer}.attn_out.weight"
+        bias: "v.blk.{vision_layer}.attn_out.bias"
+        is_float_bias: false
+        rows: v_tokens
+        inner: v_hidden
+        columns: v_hidden
+        output: vision_projected
+
+      - op: Add
+        lhs: vision_projected
+        rhs: vision_hidden
+        element_count: v_hidden_values
+        output: vision_residual
+
+      - op: LayerNorm
+        input: vision_residual
+        weight: "v.blk.{vision_layer}.ln2.weight"
+        bias: "v.blk.{vision_layer}.ln2.bias"
+        rows: v_tokens
+        hidden_size: v_hidden
+        epsilon: v_epsilon
+        output: vision_normalized
+
+      - op: Linear
+        input: vision_normalized
+        weight: "v.blk.{vision_layer}.ffn_up.weight"
+        bias: "v.blk.{vision_layer}.ffn_up.bias"
+        is_float_bias: false
+        rows: v_tokens
+        inner: v_hidden
+        columns: v_ffn
+        output: vision_feed_forward
+
+      - op: GeluBias
+        input: vision_feed_forward
+        element_count: v_ffn_values
+        row_size: v_ffn
+        is_approximate: true
+        output: vision_feed_forward
+
+      - op: Linear
+        input: vision_feed_forward
+        weight: "v.blk.{vision_layer}.ffn_down.weight"
+        bias: "v.blk.{vision_layer}.ffn_down.bias"
+        is_float_bias: false
+        rows: v_tokens
+        inner: v_ffn
+        columns: v_hidden
+        output: vision_projected
+
+      - op: Add
+        lhs: vision_projected
+        rhs: vision_residual
+        element_count: v_hidden_values
+        output: vision_hidden
+
+  - op: LayerNorm
+    input: vision_hidden
+    weight: v.post_ln.weight
+    bias: v.post_ln.bias
+    rows: v_tokens
+    hidden_size: v_hidden
+    epsilon: v_epsilon
+    output: vision_normalized
+
+  # Cosmos3EdgePatchMerger applies LayerNorm per 1152-dim patch before 2x2 spatial concatenation.
+  - op: LayerNorm
+    input: vision_normalized
+    weight: mm.norm.weight
+    bias: mm.norm.bias
+    rows: v_tokens
+    hidden_size: v_hidden
+    epsilon: v_epsilon
+    output: vision_hidden
+
+  - op: Linear
+    input: vision_hidden
+    weight: mm.0.weight
+    bias: mm.0.bias
+    is_float_bias: false
+    rows: merged_tokens
+    inner: merged_hidden
+    columns: projector_hidden
+    output: vision_projector_hidden
+
+  - op: GeluBias
+    input: vision_projector_hidden
+    element_count: projector_values
+    row_size: projector_hidden
+    is_approximate: false
+    output: vision_projector_hidden
+
+  - op: Linear
+    input: vision_projector_hidden
+    weight: mm.2.weight
+    bias: mm.2.bias
+    is_float_bias: false
+    rows: merged_tokens
+    inner: projector_hidden
+    columns: projection_size
+    output: image_embedding
+
+embedding:
+  - op: Embedding
+    indices: token_input
+    weight: token_embd.weight
+    token_count: tokens
+    hidden_size: hidden_size
+    output: hidden
+
+language:
+  - repeat: language_layers
+    as: layer
+    body:
+      - op: DSpineTapCopy
+        when: is_tapped
+        input: hidden
+        output: tapped_hidden
+        token_count: tokens
+        hidden_size: hidden_size
+        tap_index: tap_index
+        tap_count: tap_count
+
+      - op: RmsNorm
+        input: hidden
+        weight: "blk.{layer}.attn_norm.weight"
+        rows: tokens
+        hidden_size: hidden_size
+        epsilon: epsilon
+        output: normalized
+
+      - parallel:
+          - op: Linear
+            input: normalized
+            weight: "blk.{layer}.attn_q.weight"
+            rows: tokens
+            inner: hidden_size
+            columns: query_size
+            output: query
+
+          - op: Linear
+            input: normalized
+            weight: "blk.{layer}.attn_k.weight"
+            rows: tokens
+            inner: hidden_size
+            columns: kv_size
+            output: key
+
+          - op: Linear
+            input: normalized
+            weight: "blk.{layer}.attn_v.weight"
+            rows: tokens
+            inner: hidden_size
+            columns: kv_size
+            output: value
+
+      - op: MultiAxisRope
+        query: query
+        key: key
+        position_ids: positions
+        tokens: tokens
+        query_heads: query_heads
+        key_value_heads: kv_heads
+        head_dim: head_size
+        temporal_section: rope_t
+        height_section: rope_h
+        width_section: rope_w
+        frequency_base: rope_base
+        query_output: query_rotated
+        key_output: key_rotated
+
+      - op: StoreKvCache
+        key: key_rotated
+        value: value
+        token_count: tokens
+        key_value_size: kv_size
+        start_position: start_position
+        cache_capacity: capacity
+        key_cache: key_cache
+        value_cache: value_cache
+        cache_position: attention_position
+
+      - op: Attention
+        query: query_rotated
+        key_cache: key_cache
+        value_cache: value_cache
+        query_token_count: tokens
+        query_head_count: query_heads
+        key_value_head_count: kv_heads
+        cached_token_count: cached_tokens
+        start_position: start_position
+        head_dim: head_size
+        is_causal: true
+        decode_partials: decode_partials
+        cache_position: attention_position
+        output: attention
+
+      - op: Linear
+        input: attention
+        weight: "blk.{layer}.attn_output.weight"
+        rows: tokens
+        inner: query_size
+        columns: hidden_size
+        output: projected
+
+      - op: ResidualRmsNorm
+        input: projected
+        residual: hidden
+        weight: "blk.{layer}.ffn_norm.weight"
+        rows: tokens
+        hidden_size: hidden_size
+        epsilon: epsilon
+        residual_output: hidden
+        output: normalized
+
+      - op: Linear
+        input: normalized
+        weight: "blk.{layer}.ffn_up.weight"
+        rows: tokens
+        inner: hidden_size
+        columns: ffn_size
+        output: ffn_hidden
+
+      - op: Relu2
+        input: ffn_hidden
+        element_count: ffn_values
+        output: ffn_hidden
+
+      - op: Linear
+        input: ffn_hidden
+        weight: "blk.{layer}.ffn_down.weight"
+        rows: tokens
+        inner: ffn_size
+        columns: hidden_size
+        output: projected
+
+      - op: Add
+        lhs: projected
+        rhs: hidden
+        element_count: hidden_values
+        output: hidden
+
+  - op: RmsNorm
+    input: sample_hidden
+    weight: output_norm.weight
+    rows: sample_rows
+    hidden_size: hidden_size
+    epsilon: epsilon
+    output: normalized
+
+  - op: Linear
+    input: normalized
+    weight: output_weight
+    rows: sample_rows
+    inner: hidden_size
+    columns: vocabulary
+    output: logits
+
+  - op: Argmax
+    logits: logits
+    rows: sample_rows
+    columns: vocabulary
+    output: sample
+
+  - op: AdvanceSequence
+    when: is_decode
+    positions: positions
+    cache_position: cache_position
+
+# Shared-prefix K-candidate batched CoT decode step with GPU-resident masked Top-P sampling.
+batched_language:
+  - op: Embedding
+    indices: batched_tokens
+    weight: token_embd.weight
+    token_count: batch_count
+    hidden_size: hidden_size
+    output: hidden
+
+  - repeat: language_layers
+    as: layer
+    body:
+      - op: RmsNorm
+        input: hidden
+        weight: "blk.{layer}.attn_norm.weight"
+        rows: batch_count
+        hidden_size: hidden_size
+        epsilon: epsilon
+        output: normalized
+
+      - parallel:
+          - op: Linear
+            input: normalized
+            weight: "blk.{layer}.attn_q.weight"
+            rows: batch_count
+            inner: hidden_size
+            columns: query_size
+            output: query
+
+          - op: Linear
+            input: normalized
+            weight: "blk.{layer}.attn_k.weight"
+            rows: batch_count
+            inner: hidden_size
+            columns: kv_size
+            output: key
+
+          - op: Linear
+            input: normalized
+            weight: "blk.{layer}.attn_v.weight"
+            rows: batch_count
+            inner: hidden_size
+            columns: kv_size
+            output: value
+
+      - op: MultiAxisRope
+        query: query
+        key: key
+        position_ids: batched_positions
+        tokens: batch_count
+        query_heads: query_heads
+        key_value_heads: kv_heads
+        head_dim: head_size
+        temporal_section: rope_t
+        height_section: rope_h
+        width_section: rope_w
+        frequency_base: rope_base
+        query_output: query_rotated
+        key_output: key_rotated
+
+      - op: BatchedPrefixAttention
+        query: query_rotated
+        key: key_rotated
+        value: value
+        prefix_key_cache: key_cache
+        prefix_value_cache: value_cache
+        suffix_key_cache: suffix_key_cache
+        suffix_value_cache: suffix_value_cache
+        prefix_length_position: batched_prefix_length
+        suffix_step: batched_suffix_step
+        batch_count: batch_count
+        max_prefix_tokens: capacity
+        max_suffix_tokens: max_suffix_tokens
+        query_head_count: query_heads
+        key_value_head_count: kv_heads
+        head_dim: head_size
+        output: attention
+
+      - op: Linear
+        input: attention
+        weight: "blk.{layer}.attn_output.weight"
+        rows: batch_count
+        inner: query_size
+        columns: hidden_size
+        output: projected
+
+      - op: ResidualRmsNorm
+        input: projected
+        residual: hidden
+        weight: "blk.{layer}.ffn_norm.weight"
+        rows: batch_count
+        hidden_size: hidden_size
+        epsilon: epsilon
+        residual_output: hidden
+        output: normalized
+
+      - op: Linear
+        input: normalized
+        weight: "blk.{layer}.ffn_up.weight"
+        rows: batch_count
+        inner: hidden_size
+        columns: ffn_size
+        output: ffn_hidden
+
+      - op: Relu2
+        input: ffn_hidden
+        element_count: batched_ffn_values
+        output: ffn_hidden
+
+      - op: Linear
+        input: ffn_hidden
+        weight: "blk.{layer}.ffn_down.weight"
+        rows: batch_count
+        inner: ffn_size
+        columns: hidden_size
+        output: projected
+
+      - op: Add
+        lhs: projected
+        rhs: hidden
+        element_count: batched_hidden_values
+        output: hidden
+
+  - op: RmsNorm
+    input: hidden
+    weight: output_norm.weight
+    rows: batch_count
+    hidden_size: hidden_size
+    epsilon: epsilon
+    output: normalized
+
+  - op: Linear
+    input: normalized
+    weight: output_weight
+    rows: batch_count
+    inner: hidden_size
+    columns: vocabulary
+    output: batched_logits
+
+  - op: MaskedTopPSample
+    logits: batched_logits
+    rows: batch_count
+    columns: vocabulary
+    masked_eos_id: masked_eos_id
+    mask_start_0: mask_start_0
+    mask_end_0: mask_end_0
+    mask_start_1: mask_start_1
+    mask_end_1: mask_end_1
+    sampling_params: sampling_params
+    seed_buffer: seed_buffer
+    suffix_step: batched_suffix_step
+    positions: batched_positions
+    output: batched_tokens
+
+# One Euler flow-matching step of the 28-layer Action Expert sharing the VLM KV cache.
+expert:
+  - op: FourierActionEmbed
+    action: expert_action
+    timestep: expert_timestep
+    num_waypoints: expert_tokens
+    action_dim: expert_action_dim
+    num_fourier_feats: expert_fourier_feats
+    max_freq: expert_max_freq
+    output: expert_fourier
+
+  - op: Linear
+    input: expert_fourier
+    weight: expert.in.0.weight
+    rows: expert_tokens
+    inner: expert_fourier_dim
+    columns: expert_hidden_size
+    output: expert_hidden
+
+  - op: Bias
+    input: expert_hidden
+    bias: expert.in.0.bias
+    element_count: expert_hidden_values
+    row_size: expert_hidden_size
+    output: expert_hidden
+
+  - op: HyperConnectionSiluScale
+    input: expert_hidden
+    element_count: expert_hidden_values
+    scale_factor: 1.0
+    output: expert_hidden
+
+  - op: RmsNorm
+    input: expert_hidden
+    weight: expert.in.2.weight
+    rows: expert_tokens
+    hidden_size: expert_hidden_size
+    epsilon: expert_epsilon
+    output: expert_normalized
+
+  - op: Linear
+    input: expert_normalized
+    weight: expert.in.3.weight
+    bias: expert.in.3.bias
+    is_float_bias: false
+    rows: expert_tokens
+    inner: expert_hidden_size
+    columns: expert_hidden_size
+    output: expert_hidden
+
+  - op: HyperConnectionSiluScale
+    input: expert_hidden
+    element_count: expert_hidden_values
+    scale_factor: 1.0
+    output: expert_hidden
+
+  - op: RmsNorm
+    input: expert_hidden
+    weight: expert.in.5.weight
+    rows: expert_tokens
+    hidden_size: expert_hidden_size
+    epsilon: expert_epsilon
+    output: expert_normalized
+
+  - op: Linear
+    input: expert_normalized
+    weight: expert.in.6.weight
+    bias: expert.in.6.bias
+    is_float_bias: false
+    rows: expert_tokens
+    inner: expert_hidden_size
+    columns: expert_hidden_size
+    output: expert_projected
+
+  - op: LayerNorm
+    input: expert_projected
+    weight: expert.in.norm.weight
+    bias: expert.in.norm.bias
+    rows: expert_tokens
+    hidden_size: expert_hidden_size
+    epsilon: expert_epsilon
+    output: expert_hidden
+
+  - repeat: expert_layers
+    as: expert_layer
+    body:
+      - op: RmsNorm
+        input: expert_hidden
+        weight: "expert.blk.{expert_layer}.attn_norm.weight"
+        rows: expert_tokens
+        hidden_size: expert_hidden_size
+        epsilon: expert_epsilon
+        output: expert_normalized
+
+      - parallel:
+          - op: Linear
+            input: expert_normalized
+            weight: "expert.blk.{expert_layer}.attn_q.weight"
+            rows: expert_tokens
+            inner: expert_hidden_size
+            columns: expert_query_size
+            output: expert_query
+
+          - op: Linear
+            input: expert_normalized
+            weight: "expert.blk.{expert_layer}.attn_k.weight"
+            rows: expert_tokens
+            inner: expert_hidden_size
+            columns: expert_kv_size
+            output: expert_key
+
+          - op: Linear
+            input: expert_normalized
+            weight: "expert.blk.{expert_layer}.attn_v.weight"
+            rows: expert_tokens
+            inner: expert_hidden_size
+            columns: expert_kv_size
+            output: expert_value
+
+      - op: MultiAxisRope
+        query: expert_query
+        key: expert_key
+        position_ids: expert_positions
+        tokens: expert_tokens
+        query_heads: expert_query_heads
+        key_value_heads: expert_kv_heads
+        head_dim: expert_head_size
+        temporal_section: rope_t
+        height_section: rope_h
+        width_section: rope_w
+        frequency_base: expert_rope_base
+        query_output: expert_query_rotated
+        key_output: expert_key_rotated
+
+      - op: StoreKvCache
+        key: expert_key_rotated
+        value: expert_value
+        token_count: expert_tokens
+        key_value_size: expert_kv_size
+        start_position: 0
+        cache_capacity: capacity
+        key_cache: key_cache
+        value_cache: value_cache
+        cache_position: expert_cache_position
+
+      - op: Attention
+        query: expert_query_rotated
+        key_cache: key_cache
+        value_cache: value_cache
+        query_token_count: expert_tokens
+        query_head_count: expert_query_heads
+        key_value_head_count: expert_kv_heads
+        cached_token_count: capacity
+        start_position: 0
+        head_dim: expert_head_size
+        is_causal: false
+        cache_position: expert_cache_position
+        output: expert_attention
+
+      - op: Linear
+        input: expert_attention
+        weight: "expert.blk.{expert_layer}.attn_output.weight"
+        rows: expert_tokens
+        inner: expert_query_size
+        columns: expert_hidden_size
+        output: expert_projected
+
+      - op: ResidualRmsNorm
+        input: expert_projected
+        residual: expert_hidden
+        weight: "expert.blk.{expert_layer}.ffn_norm.weight"
+        rows: expert_tokens
+        hidden_size: expert_hidden_size
+        epsilon: expert_epsilon
+        residual_output: expert_hidden
+        output: expert_normalized
+
+      - op: Linear
+        input: expert_normalized
+        weight: "expert.blk.{expert_layer}.ffn_up.weight"
+        rows: expert_tokens
+        inner: expert_hidden_size
+        columns: expert_ffn_size
+        output: expert_ffn_hidden
+
+      - op: Relu2
+        input: expert_ffn_hidden
+        element_count: expert_ffn_values
+        output: expert_ffn_hidden
+
+      - op: Linear
+        input: expert_ffn_hidden
+        weight: "expert.blk.{expert_layer}.ffn_down.weight"
+        rows: expert_tokens
+        inner: expert_ffn_size
+        columns: expert_hidden_size
+        output: expert_projected
+
+      - op: Add
+        lhs: expert_projected
+        rhs: expert_hidden
+        element_count: expert_hidden_values
+        output: expert_hidden
+
+  - op: RmsNorm
+    input: expert_hidden
+    weight: expert.output_norm.weight
+    rows: expert_tokens
+    hidden_size: expert_hidden_size
+    epsilon: expert_epsilon
+    output: expert_normalized
+
+  - op: Linear
+    input: expert_normalized
+    weight: expert.out.weight
+    rows: expert_tokens
+    inner: expert_hidden_size
+    columns: expert_action_dim
+    output: expert_velocity
+
+  - op: Bias
+    input: expert_velocity
+    bias: expert.out.bias
+    element_count: expert_action_values
+    row_size: expert_action_dim
+    output: expert_velocity
+
+  - op: FlowStep
+    state: expert_action
+    velocity: expert_velocity
+    dt: expert_dt
+    element_count: expert_action_values
+    output: expert_action

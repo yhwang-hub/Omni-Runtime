@@ -1,5 +1,6 @@
 #include "Omni-Runtime/models/registry.h"
 
+#include "Omni-Runtime/models/alpamayo/model.h"
 #include "Omni-Runtime/models/qwen3_5/model.h"
 #include "Omni-Runtime/models/qwen3_vl/model.h"
 #include "Omni-Runtime/models/qwen4/model.h"
@@ -15,6 +16,9 @@ bool RegisterBuiltinModels(ModelRegistry *const registry) {
   };
   const ModelRegistry::Factory qwen35 = []() { return std::make_unique<qwen3_5::Qwen35Model>(); };
   const ModelRegistry::Factory qwen4 = []() { return std::make_unique<qwen4::Qwen4Model>(); };
+  const ModelRegistry::Factory alpamayo = []() {
+    return std::make_unique<alpamayo::AlpamayoModel>();
+  };
   OMNI_RETURN_VAL_IF(!registry->Register("qwen3_vl", qwen_vl_factory) ||
                          !registry->Register("qwen3vl", qwen_vl_factory) ||
                          !registry->Register("qwen3_8_nvfp4", qwen35) ||
@@ -25,7 +29,14 @@ bool RegisterBuiltinModels(ModelRegistry *const registry) {
                          !registry->Register("qwen4_35b_a3b_nvfp4", qwen4) ||
                          !registry->Register("qwen4-35b-A3B-nvfp4", qwen4) ||
                          !registry->Register("qwen4_35b_a3b_fp8", qwen4) ||
-                         !registry->Register("qwen4-35b-A3B-fp8", qwen4),
+                         !registry->Register("qwen4-35b-A3B-fp8", qwen4) ||
+                         !registry->Register("alpamayo", alpamayo) ||
+                         !registry->Register("alpamayo2_edge", alpamayo) ||
+                         !registry->Register("alpamayo2-edge", alpamayo) ||
+                         !registry->Register("alpamayo2_super", alpamayo) ||
+                         !registry->Register("alpamayo2-super", alpamayo) ||
+                         !registry->Register("alpamayo1_5", alpamayo) ||
+                         !registry->Register("alpamayo-1.5-10b", alpamayo),
                      false);
   return true;
 }

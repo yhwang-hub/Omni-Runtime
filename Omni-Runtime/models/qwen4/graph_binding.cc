@@ -87,7 +87,8 @@ bool Qwen4Executor::MakeLanguageNodes(const int32_t tokens, const int32_t start,
   const int32_t channels = recurrent + 2 * c.recurrent_key_heads * c.recurrent_head_size;
   const int32_t qsa_qk_size =
       (c.qsa_indexer_n_heads + c.qsa_indexer_kv_heads) * c.qsa_indexer_head_dim;
-  const bool use_cache_position = is_decode || is_verify;
+  const bool use_cache_position = is_decode || is_verify || start < 0;
+  const int32_t resolved_start = start < 0 ? 0 : start;
   const int32_t sample_rows = is_verify ? tokens : 1;
   const size_t scalar_bytes = backend::ElementBytes(ComputeType());
   const backend::DeviceView last_hc_hidden = View("hc_hidden").Slice(
@@ -143,8 +144,9 @@ bool Qwen4Executor::MakeLanguageNodes(const int32_t tokens, const int32_t start,
       {"rope_h", c.mrope_sections[1]},
       {"rope_w", c.mrope_sections[2]},
       {"capacity", model_.config().max_context_tokens()},
-      {"start_position", start},
-      {"cached_tokens", use_cache_position ? model_.config().max_context_tokens() : start + tokens},
+      {"start_position", resolved_start},
+      {"cached_tokens",
+       use_cache_position ? model_.config().max_context_tokens() : resolved_start + tokens},
       {"vocabulary", c.vocabulary_size},
       {"query_values", static_cast<uint64_t>(tokens) * c.query_head_count * c.head_size},
       {"recurrent_values", static_cast<uint64_t>(tokens) * recurrent},

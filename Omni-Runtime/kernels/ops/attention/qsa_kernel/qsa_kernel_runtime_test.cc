@@ -110,6 +110,30 @@ TEST_F(QsaCudaKernelTest, Stage1RetrievesLongContextNeedleBeyond8KAndMatchesDeco
   for (size_t i = 0U; i < last_token_offset; ++i) {
     EXPECT_NEAR(actual_m2[last_token_offset + i], actual_m1[i], 1.0e-4f);
   }
+
+  // Also verify M=8 Multi-Query Shared-K path matches M=1 on the final query position.
+  std::vector<float> query_m8(8U * kQueryHeads * kHeadDim, 1.0f);
+  std::vector<float> index_q_m8(8U * kIndexHeads * kIndexHeadDim, 1.0f);
+  const auto q8_buf = memory::Buffer::CreateDeviceBufferFromVector(backend(), query_m8);
+  const auto iq8_buf = memory::Buffer::CreateDeviceBufferFromVector(backend(), index_q_m8);
+  const auto out8_buf = memory::Buffer::CreateDeviceBuffer<float>(backend(), query_m8.size());
+  const auto partials8_buf =
+      memory::Buffer::CreateDeviceBuffer<float>(backend(), 8U * kQueryHeads * 16U * 258U);
+  backend::QsaSparseAttention op_m8 = op_m1;
+  op_m8.query = q8_buf->view();
+  op_m8.index_q = iq8_buf->view();
+  op_m8.decode_partials = partials8_buf->view();
+  op_m8.output = out8_buf->view();
+  op_m8.query_token_count = 8;
+  op_m8.start_position = kCachedTokens - 8;
+  ASSERT_TRUE((runtime::CudaOperator<float, backend::QsaSparseAttention>::Launch(op_m8)));
+  ASSERT_TRUE(Sync());
+  std::vector<float> actual_m8(query_m8.size(), 0.0f);
+  ASSERT_TRUE(out8_buf->CopyDataToVector(&actual_m8));
+  const size_t m8_last_offset = 7U * last_token_offset;
+  for (size_t i = 0U; i < last_token_offset; ++i) {
+    EXPECT_NEAR(actual_m8[m8_last_offset + i], actual_m1[i], 1.0e-4f);
+  }
 }
 
 } // namespace

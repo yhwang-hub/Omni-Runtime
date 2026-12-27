@@ -51,8 +51,10 @@ public:
       auto &arena = api::KernelWorkspaceArena::DefaultCudaArena();
       backend::DeviceView act_fp8;
       backend::DeviceView act_scales;
-      const size_t act_bytes = static_cast<size_t>(args.rows) * args.inner * sizeof(uint8_t);
-      const size_t scale_bytes = static_cast<size_t>(args.rows) * sizeof(float);
+      // Floor at 512 rows so later larger calls never free pointers captured in earlier CUDA Graphs.
+      const size_t alloc_rows = static_cast<size_t>(std::max(512, args.rows));
+      const size_t act_bytes = alloc_rows * args.inner * sizeof(uint8_t);
+      const size_t scale_bytes = alloc_rows * sizeof(float);
       if (arena.AcquireWorkspace("fp8_channel_act_q", act_bytes, &act_fp8) &&
           arena.AcquireWorkspace("fp8_channel_act_s", scale_bytes, &act_scales)) {
         const char *const kHeader =
