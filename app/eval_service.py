@@ -543,6 +543,10 @@ def build_evaluation_summary(run: Dict[str, Any]) -> Dict[str, Any]:
     status = run.get("status", "")
     cfg = run.get("config") or {}
     res = run.get("results") or {}
+    model_name_lower = str(run.get("model") or cfg.get("model") or "").lower()
+    is_qsa_model = "qwen4" in model_name_lower
+    attn_label = "GDN/QSA" if is_qsa_model else ("GDN/GQA" if "qwen3.8" in model_name_lower else "注意力/KV")
+    retrieval_label = "QSA 稀疏检索" if is_qsa_model else "长上下文注意力检索"
     overall = (
         compute_overall(res)
         if status == "running" or not res.get("overall")
@@ -618,7 +622,7 @@ def build_evaluation_summary(run: Dict[str, Any]) -> Dict[str, Any]:
             warnings.append(detail)
         elif last_ppl <= first_ppl * 1.15:
             lvl = "ok"
-            detail = f"{ctx}-token 长上下文状态平稳（首桶 {first_ppl:.2f} → 最低 {min_ppl:.2f} → 尾桶 {last_ppl:.2f}），未见明显 GDN/QSA 遗忘或精度崩塌。"
+            detail = f"{ctx}-token 长上下文状态平稳（首桶 {first_ppl:.2f} → 最低 {min_ppl:.2f} → 尾桶 {last_ppl:.2f}），未见明显 {attn_label} 遗忘或精度崩塌。"
             highlights.append(f"{ctx}-token 长上下文位置 PPL 平稳（首桶 {first_ppl:.2f} → 尾桶 {last_ppl:.2f}）")
         else:
             lvl = "warn"
@@ -683,7 +687,7 @@ def build_evaluation_summary(run: Dict[str, Any]) -> Dict[str, Any]:
         max_len = max(niah.get("lengths") or [0])
         if rec >= 0.90:
             nlvl = "ok"
-            ndetail = f"长上下文大海捞针召回率 {rec * 100:.1f}%（{niah['passed_cells']}/{niah['total_cells']}，最高 {max_len} tok），QSA 稀疏检索稳定。"
+            ndetail = f"长上下文大海捞针召回率 {rec * 100:.1f}%（{niah['passed_cells']}/{niah['total_cells']}，最高 {max_len} tok），{retrieval_label}稳定。"
             highlights.append(f"大海捞针 (最高 {max_len} tok) 召回率 {rec * 100:.1f}%")
         elif rec >= 0.70:
             nlvl = "warn"
@@ -693,7 +697,7 @@ def build_evaluation_summary(run: Dict[str, Any]) -> Dict[str, Any]:
         else:
             nlvl = "err"
             severe_issues += 1
-            ndetail = f"长上下文大海捞针召回率偏低（{rec * 100:.1f}%，最高 {max_len} tok），请检查 QSA 稀疏选块或 RoPE 位置编码。"
+            ndetail = f"长上下文大海捞针召回率偏低（{rec * 100:.1f}%，最高 {max_len} tok），请检查 {retrieval_label} 或 RoPE 位置编码。"
             warnings.append(ndetail)
         dimensions.append({"name": "长上下文大海捞针 (NIAH)", "level": nlvl, "detail": ndetail})
 
@@ -710,7 +714,7 @@ def build_evaluation_summary(run: Dict[str, Any]) -> Dict[str, Any]:
         plvl = "ok" if p_last["decode_tps"] >= p0["decode_tps"] * 0.55 else "warn"
         if plvl == "warn":
             minor_issues += 1
-            warnings.append(f"长上下文 Decode 吞吐随长度衰减明显（{p0['decode_tps']:.1f} → {p_last['decode_tps']:.1f} tok/s），建议关注 KV/QSA 带宽占用。")
+            warnings.append(f"长上下文 Decode 吞吐随长度衰减明显（{p0['decode_tps']:.1f} → {p_last['decode_tps']:.1f} tok/s），建议关注 {attn_label} KV 带宽占用。")
         else:
             highlights.append(f"性能阶梯稳健：最高 Prefill {perf.get('max_prefill_tps', 0.0):.0f} tok/s，峰值显存 {perf.get('peak_gpu_memory_gb', 0.0):.2f} GiB")
         dimensions.append({"name": "性能阶梯与资源画像", "level": plvl, "detail": pdetail})

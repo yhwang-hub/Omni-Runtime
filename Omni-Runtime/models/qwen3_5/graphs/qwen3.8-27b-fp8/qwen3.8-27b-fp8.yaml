@@ -344,7 +344,6 @@ language:
             head_dim: head_size
             is_causal: true
             output: attention
-            decode_partials: decode_partials
             cache_position: attention_position
           - op: SigmoidGate
             input: attention
@@ -422,13 +421,28 @@ sampling:
     hidden_size: hidden_size
     epsilon: epsilon
     output: normalized
-  - op: Linear
+  - op: QuantizeActivation
     input: normalized
+    weight_type: 8
+    is_packed_q8: true
+    rows: sample_rows
+    columns: hidden_size
+    is_decode: true
+    output: output_quantized
+    scales: output_scales
+  - op: QuantizedLinear
+    input: output_quantized
     weight: output.weight
+    is_packed_q8: true
+    is_soa_weight: is_output_soa
+    weight_type: output.weight.type
+    weight_scale: output.weight.scale
     rows: sample_rows
     inner: hidden_size
     columns: vocabulary
     output: logits
+    activation_scales: output_scales
+    activation_block_size: 32
   - op: Argmax
     logits: logits
     rows: sample_rows

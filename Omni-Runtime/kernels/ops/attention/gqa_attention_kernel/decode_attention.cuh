@@ -447,6 +447,259 @@ __global__ void MergeDecodeAttentionImpl(const float *const partials, const int3
   output[head * head_dim + dimension] = FromFloat<T>(accumulator / denominator);
 }
 
+template <typename Cache>
+__device__ __forceinline__ void LoadShared8ToFloat(const Cache *const src, float out[8]) {
+  if constexpr (std::is_same_v<Cache, __half>) {
+    const uint4 packed = *reinterpret_cast<const uint4 *>(src);
+    const __half2 *const h2 = reinterpret_cast<const __half2 *>(&packed);
+#pragma unroll
+    for (int32_t i = 0; i < 4; ++i) {
+      const float2 f = __half22float2(h2[i]);
+      out[i * 2] = f.x;
+      out[i * 2 + 1] = f.y;
+    }
+  } else if constexpr (std::is_same_v<Cache, __nv_bfloat16>) {
+    const uint4 packed = *reinterpret_cast<const uint4 *>(src);
+    const __nv_bfloat162 *const b2 = reinterpret_cast<const __nv_bfloat162 *>(&packed);
+#pragma unroll
+    for (int32_t i = 0; i < 4; ++i) {
+      const float2 f = __bfloat1622float2(b2[i]);
+      out[i * 2] = f.x;
+      out[i * 2 + 1] = f.y;
+    }
+  } else {
+    const float4 f0 = *reinterpret_cast<const float4 *>(src);
+    const float4 f1 = *reinterpret_cast<const float4 *>(src + 4);
+    out[0] = f0.x;
+    out[1] = f0.y;
+    out[2] = f0.z;
+    out[3] = f0.w;
+    out[4] = f1.x;
+    out[5] = f1.y;
+    out[6] = f1.z;
+    out[7] = f1.w;
+  }
+}
+
+// High-occupancy Split-K + GQA-shared multi-query causal decode/verify kernel for head_dim=256.
+// Grid:  (num_q_groups, kv_heads, partition_cap)
+// Block: (32, 8, 1) — each warp serves 1 Q head across up to 4 queries sharing 1 KV load.
+template <typename T, int32_t kIsFp16KeyValue>
+__global__ __launch_bounds__(256) void SplitKMultiQueryDecode256Impl(
+    const T *const __restrict__ query, const void *const __restrict__ key_raw,
+    const void *const __restrict__ value_raw, const int32_t query_tokens,
+    const int32_t query_heads, const int32_t kv_heads, const int32_t cached_tokens,
+    const int32_t start_position, const int32_t partition_cap,
+    const int32_t *const __restrict__ cache_position, float *const __restrict__ partials) {
+  constexpr int32_t kHeadDim = 256;
+  constexpr int32_t kTileK = 8;
+  constexpr int32_t kStride = 264;
+  constexpr int32_t kMaxQPerBlock = 4;
+  constexpr float kScale = 0.0625F;
+  using Cache = std::conditional_t<kIsFp16KeyValue != 0, __half, T>;
+  const Cache *const key = reinterpret_cast<const Cache *>(key_raw);
+  const Cache *const value = reinterpret_cast<const Cache *>(value_raw);
+
+  const int32_t lane = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = static_cast<int32_t>(threadIdx.y);
+  const int32_t tid = warp * 32 + lane;
+  const int32_t q_group = static_cast<int32_t>(blockIdx.x);
+  const int32_t kv_head = static_cast<int32_t>(blockIdx.y);
+  const int32_t part = static_cast<int32_t>(blockIdx.z);
+  const int32_t ratio = query_heads / kv_heads;
+  const int32_t q_begin = q_group * kMaxQPerBlock;
+  const int32_t q_count = min(kMaxQPerBlock, query_tokens - q_begin);
+  if (q_count <= 0) {
+    return;
+  }
+
+  const int32_t base_pos = cache_position != nullptr ? *cache_position : start_position;
+  const int32_t actual_cached =
+      cache_position != nullptr ? min(cached_tokens, base_pos + query_tokens) : cached_tokens;
+  const int32_t max_key_limit = min(actual_cached, base_pos + query_tokens);
+  const int32_t active_parts = min(partition_cap, max(1, (max_key_limit + 255) / 256));
+
+  const auto write_empty = [&]() {
+    if (warp < ratio && lane == 0) {
+      const int32_t q_head = kv_head * ratio + warp;
+      for (int32_t qi = 0; qi < q_count; ++qi) {
+        const int32_t q_idx = q_begin + qi;
+        const int64_t p_base =
+            ((static_cast<int64_t>(q_idx) * query_heads + q_head) * partition_cap + part) * 258LL;
+        partials[p_base + 256] = -1.0e38F;
+        partials[p_base + 257] = 0.0F;
+      }
+    }
+  };
+
+  if (part >= active_parts || max_key_limit <= 0) {
+    write_empty();
+    return;
+  }
+
+  const int32_t chunk = (max_key_limit + active_parts - 1) / active_parts;
+  const int32_t part_begin = part * chunk;
+  const int32_t part_end = min(max_key_limit, part_begin + chunk);
+  if (part_begin >= part_end) {
+    write_empty();
+    return;
+  }
+
+  float q_reg[kMaxQPerBlock][8];
+  float o_reg[kMaxQPerBlock][8];
+  float m_reg[kMaxQPerBlock];
+  float l_reg[kMaxQPerBlock];
+  const int32_t q_head = kv_head * ratio + warp;
+  const int32_t d_base = lane * 8;
+  if (warp < ratio) {
+#pragma unroll
+    for (int32_t qi = 0; qi < kMaxQPerBlock; ++qi) {
+      m_reg[qi] = -1.0e38F;
+      l_reg[qi] = 0.0F;
+      const int32_t q_idx = q_begin + qi;
+      if (qi < q_count) {
+        const int64_t q_off =
+            (static_cast<int64_t>(q_idx) * query_heads + q_head) * kHeadDim + d_base;
+#pragma unroll
+        for (int32_t j = 0; j < 8; ++j) {
+          q_reg[qi][j] = ToFloat(query[q_off + j]) * kScale;
+          o_reg[qi][j] = 0.0F;
+        }
+      }
+    }
+  }
+
+  __shared__ __align__(16) Cache k_smem[kTileK * kStride];
+  __shared__ __align__(16) Cache v_smem[kTileK * kStride];
+  const int32_t load_tk = tid >> 5;
+  const int32_t load_d = (tid & 31) * 8;
+  const int32_t smem_dst = load_tk * kStride + load_d;
+
+  for (int32_t k_base = part_begin; k_base < part_end; k_base += kTileK) {
+    const int32_t load_pos = k_base + load_tk;
+    if (load_pos < part_end) {
+      const int64_t kv_off =
+          (static_cast<int64_t>(load_pos) * kv_heads + kv_head) * kHeadDim + load_d;
+      if constexpr (sizeof(Cache) == 2U) {
+        *reinterpret_cast<uint4 *>(k_smem + smem_dst) =
+            *reinterpret_cast<const uint4 *>(key + kv_off);
+        *reinterpret_cast<uint4 *>(v_smem + smem_dst) =
+            *reinterpret_cast<const uint4 *>(value + kv_off);
+      } else {
+        *reinterpret_cast<float4 *>(k_smem + smem_dst) =
+            *reinterpret_cast<const float4 *>(key + kv_off);
+        *reinterpret_cast<float4 *>(k_smem + smem_dst + 4) =
+            *reinterpret_cast<const float4 *>(key + kv_off + 4);
+        *reinterpret_cast<float4 *>(v_smem + smem_dst) =
+            *reinterpret_cast<const float4 *>(value + kv_off);
+        *reinterpret_cast<float4 *>(v_smem + smem_dst + 4) =
+            *reinterpret_cast<const float4 *>(value + kv_off + 4);
+      }
+    }
+    __syncthreads();
+
+    if (warp < ratio) {
+      const int32_t tk_limit = min(kTileK, part_end - k_base);
+      for (int32_t tk = 0; tk < tk_limit; ++tk) {
+        const int32_t k_pos = k_base + tk;
+        float k_val[8];
+        float v_val[8];
+        LoadShared8ToFloat(k_smem + tk * kStride + d_base, k_val);
+        LoadShared8ToFloat(v_smem + tk * kStride + d_base, v_val);
+#pragma unroll
+        for (int32_t qi = 0; qi < kMaxQPerBlock; ++qi) {
+          if (qi >= q_count) {
+            break;
+          }
+          const int32_t q_idx = q_begin + qi;
+          const int32_t q_limit = min(actual_cached, base_pos + q_idx + 1);
+          if (k_pos >= q_limit) {
+            continue;
+          }
+          float dot = 0.0F;
+#pragma unroll
+          for (int32_t j = 0; j < 8; ++j) {
+            dot = fmaf(q_reg[qi][j], k_val[j], dot);
+          }
+#pragma unroll
+          for (int32_t offset = 16; offset > 0; offset >>= 1) {
+            dot += __shfl_xor_sync(0xFFFFFFFFU, dot, offset);
+          }
+          const float prev_m = m_reg[qi];
+          const float next_m = fmaxf(prev_m, dot);
+          const float alpha = l_reg[qi] > 0.0F ? __expf(prev_m - next_m) : 0.0F;
+          const float prob = __expf(dot - next_m);
+          l_reg[qi] = fmaf(l_reg[qi], alpha, prob);
+          m_reg[qi] = next_m;
+#pragma unroll
+          for (int32_t j = 0; j < 8; ++j) {
+            o_reg[qi][j] = fmaf(o_reg[qi][j], alpha, prob * v_val[j]);
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (warp < ratio) {
+    for (int32_t qi = 0; qi < q_count; ++qi) {
+      const int32_t q_idx = q_begin + qi;
+      const int64_t p_base =
+          ((static_cast<int64_t>(q_idx) * query_heads + q_head) * partition_cap + part) * 258LL;
+#pragma unroll
+      for (int32_t j = 0; j < 8; ++j) {
+        partials[p_base + d_base + j] = o_reg[qi][j];
+      }
+      if (lane == 0) {
+        partials[p_base + 256] = m_reg[qi];
+        partials[p_base + 257] = l_reg[qi];
+      }
+    }
+  }
+}
+
+template <typename T>
+__global__ __launch_bounds__(256) void MergeSplitKMultiQuery256Impl(
+    const float *const __restrict__ partials, const int32_t query_tokens,
+    const int32_t query_heads, const int32_t cached_tokens, const int32_t start_position,
+    const int32_t partition_cap, const int32_t *const __restrict__ cache_position,
+    T *const __restrict__ output) {
+  const int32_t q_head = static_cast<int32_t>(blockIdx.x);
+  const int32_t q_idx = static_cast<int32_t>(blockIdx.y);
+  const int32_t d = static_cast<int32_t>(threadIdx.x);
+  if (q_head >= query_heads || q_idx >= query_tokens || d >= 256) {
+    return;
+  }
+  const int32_t base_pos = cache_position != nullptr ? *cache_position : start_position;
+  const int32_t actual_cached =
+      cache_position != nullptr ? min(cached_tokens, base_pos + query_tokens) : cached_tokens;
+  const int32_t max_key_limit = min(actual_cached, base_pos + query_tokens);
+  const int32_t active_parts = min(partition_cap, max(1, (max_key_limit + 255) / 256));
+
+  float out_acc = 0.0F;
+  float max_val = -1.0e38F;
+  float sum_exp = 0.0F;
+  const int64_t head_base =
+      (static_cast<int64_t>(q_idx) * query_heads + q_head) * partition_cap * 258LL;
+  for (int32_t part = 0; part < active_parts; ++part) {
+    const int64_t p_base = head_base + static_cast<int64_t>(part) * 258LL;
+    const float part_l = partials[p_base + 257];
+    if (part_l <= 0.0F) {
+      continue;
+    }
+    const float part_m = partials[p_base + 256];
+    const float next_m = fmaxf(max_val, part_m);
+    const float old_scale = sum_exp > 0.0F ? __expf(max_val - next_m) : 0.0F;
+    const float new_scale = __expf(part_m - next_m);
+    out_acc = fmaf(out_acc, old_scale, new_scale * partials[p_base + d]);
+    sum_exp = fmaf(sum_exp, old_scale, new_scale * part_l);
+    max_val = next_m;
+  }
+  const float final_val = sum_exp > 0.0F ? __fdividef(out_acc, sum_exp) : 0.0F;
+  output[(static_cast<int64_t>(q_idx) * query_heads + q_head) * 256LL + d] =
+      FromFloat<T>(final_val);
+}
+
 } // namespace gqa_attention_kernel
 } // namespace kernels
 } // namespace omni_runtime

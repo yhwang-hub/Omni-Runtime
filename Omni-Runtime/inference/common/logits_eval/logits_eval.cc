@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <thread>
 
 #include "Omni-Runtime/utils/utils.h"
 
@@ -240,9 +242,12 @@ bool CompareLogitsRows(const float *const ref_logits, const float *const cand_lo
 bool RunLogitsEvaluationLoop(const LogitsEvalRequest &request,
                              const std::vector<int32_t> &tokens, const LogitsEvalHooks &hooks,
                              LogitsEvalResult *const result, std::string *const error_message) {
-  if (result == nullptr || hooks.logits_buffer == nullptr || hooks.vocabulary_size <= 0 ||
-      hooks.max_verify_tokens < 2 || !hooks.prefill_prefix || !hooks.verify_chunk ||
-      !hooks.commit_chunk || !hooks.decode_single) {
+  const bool use_batched_eval =
+      static_cast<bool>(hooks.eval_logits_chunk) && hooks.max_eval_chunk_tokens >= 2;
+  if (result == nullptr || hooks.vocabulary_size <= 0 || !hooks.prefill_prefix ||
+      (!use_batched_eval &&
+       (hooks.logits_buffer == nullptr || hooks.max_verify_tokens < 2 || !hooks.verify_chunk ||
+        !hooks.commit_chunk || !hooks.decode_single))) {
     SetErr(error_message, "invalid logits evaluation hooks");
     return false;
   }
@@ -262,28 +267,65 @@ bool RunLogitsEvaluationLoop(const LogitsEvalRequest &request,
   result->backend_name = hooks.backend_name;
 
   std::vector<float> logits_host;
-  auto score_rows = [&](const int32_t start_pos, const int32_t row_count) -> bool {
-    if (!CopyLogitsBufferToFloat32(*hooks.logits_buffer, hooks.scalar_type, row_count,
-                                   hooks.vocabulary_size, &logits_host, error_message)) {
+  auto score_rows = [&](const memory::Buffer &logits_buf, const int32_t start_pos,
+                        const int32_t row_count) -> bool {
+    if (!CopyLogitsBufferToFloat32(logits_buf, hooks.scalar_type, row_count, hooks.vocabulary_size,
+                                   &logits_host, error_message)) {
+      return false;
+    }
+    std::vector<double> row_nlls(static_cast<size_t>(row_count), 0.0);
+    std::vector<int32_t> row_argmax(static_cast<size_t>(row_count), -1);
+    std::atomic<bool> has_error{false};
+    const auto score_range = [&](const int32_t begin_r, const int32_t end_r) {
+      for (int32_t r = begin_r; r < end_r; ++r) {
+        if (has_error.load(std::memory_order_relaxed)) {
+          return;
+        }
+        const int32_t pos = start_pos + r;
+        const int32_t target = tokens[static_cast<size_t>(pos + 1)];
+        const float *const row_ptr =
+            logits_host.data() + static_cast<size_t>(r) * static_cast<size_t>(hooks.vocabulary_size);
+        if (!ScoreLogitsRow(row_ptr, hooks.vocabulary_size, target,
+                            &row_nlls[static_cast<size_t>(r)],
+                            &row_argmax[static_cast<size_t>(r)])) {
+          has_error.store(true, std::memory_order_relaxed);
+          return;
+        }
+      }
+    };
+    const int32_t hw_threads =
+        static_cast<int32_t>(std::max(1U, std::thread::hardware_concurrency()));
+    const int32_t num_threads =
+        row_count >= 4 ? std::min({row_count, hw_threads, 8}) : 1;
+    if (num_threads <= 1) {
+      score_range(0, row_count);
+    } else {
+      std::vector<std::thread> workers;
+      workers.reserve(static_cast<size_t>(num_threads));
+      for (int32_t t = 0; t < num_threads; ++t) {
+        const int32_t b = (row_count * t) / num_threads;
+        const int32_t e = (row_count * (t + 1)) / num_threads;
+        workers.emplace_back(score_range, b, e);
+      }
+      for (auto &w : workers) {
+        w.join();
+      }
+    }
+    if (has_error.load(std::memory_order_relaxed)) {
+      SetErr(error_message, "failed to score logits row (NaN/Inf or invalid target token id)");
       return false;
     }
     for (int32_t r = 0; r < row_count; ++r) {
       const int32_t pos = start_pos + r;
       const int32_t target = tokens[static_cast<size_t>(pos + 1)];
-      const float *const row_ptr =
-          logits_host.data() + static_cast<size_t>(r) * static_cast<size_t>(hooks.vocabulary_size);
-      double nll = 0.0;
-      int32_t argmax_id = -1;
-      if (!ScoreLogitsRow(row_ptr, hooks.vocabulary_size, target, &nll, &argmax_id)) {
-        SetErr(error_message, "failed to score logits row (NaN/Inf or invalid target token id)");
-        return false;
-      }
-      result->total_nll += nll;
+      result->total_nll += row_nlls[static_cast<size_t>(r)];
       ++result->evaluated_token_count;
-      if (argmax_id == target) {
+      if (row_argmax[static_cast<size_t>(r)] == target) {
         ++result->top1_hit_count;
       }
       if (request.logits_callback) {
+        const float *const row_ptr =
+            logits_host.data() + static_cast<size_t>(r) * static_cast<size_t>(hooks.vocabulary_size);
         if (!request.logits_callback(pos, target, row_ptr, hooks.vocabulary_size)) {
           result->is_cancelled = true;
           return true;
@@ -293,6 +335,38 @@ bool RunLogitsEvaluationLoop(const LogitsEvalRequest &request,
     return true;
   };
 
+  const int32_t last_pred_pos = total_tokens - 2;
+  if (use_batched_eval) {
+    if (request.eval_start_index > 0) {
+      std::vector<int32_t> prefix(tokens.begin(), tokens.begin() + request.eval_start_index);
+      double prefix_ms = 0.0;
+      if (!hooks.prefill_prefix(prefix, &prefix_ms)) {
+        return false;
+      }
+      result->eval_time_ms += prefix_ms;
+    }
+    for (int32_t pos = request.eval_start_index; pos <= last_pred_pos;) {
+      const int32_t remaining = last_pred_pos - pos + 1;
+      const int32_t chunk_len = std::min(hooks.max_eval_chunk_tokens, remaining);
+      std::vector<int32_t> chunk(tokens.begin() + pos, tokens.begin() + pos + chunk_len);
+      const memory::Buffer *chunk_logits = nullptr;
+      double chunk_ms = 0.0;
+      if (!hooks.eval_logits_chunk(chunk, pos, &chunk_logits, &chunk_ms) ||
+          chunk_logits == nullptr) {
+        return false;
+      }
+      result->eval_time_ms += chunk_ms;
+      if (!score_rows(*chunk_logits, pos, chunk_len)) {
+        return false;
+      }
+      if (result->is_cancelled) {
+        return true;
+      }
+      pos += chunk_len;
+    }
+    return true;
+  }
+
   // Phase 1: Prefill tokens[0 .. eval_start_index] to obtain logits for position eval_start_index.
   const int32_t prefix_len = request.eval_start_index + 1;
   std::vector<int32_t> prefix(tokens.begin(), tokens.begin() + prefix_len);
@@ -301,7 +375,7 @@ bool RunLogitsEvaluationLoop(const LogitsEvalRequest &request,
     return false;
   }
   result->eval_time_ms += step_ms;
-  if (!score_rows(request.eval_start_index, 1)) {
+  if (!score_rows(*hooks.logits_buffer, request.eval_start_index, 1)) {
     return false;
   }
   if (result->is_cancelled) {
@@ -310,7 +384,6 @@ bool RunLogitsEvaluationLoop(const LogitsEvalRequest &request,
 
   // Phase 2: Advance through remaining prediction positions [eval_start_index + 1 .. total - 2]
   // in chunks of up to max_verify_tokens for high throughput.
-  const int32_t last_pred_pos = total_tokens - 2;
   for (int32_t pos = request.eval_start_index + 1; pos <= last_pred_pos;) {
     const int32_t remaining = last_pred_pos - pos + 1;
     if (remaining >= 2) {
@@ -321,7 +394,7 @@ bool RunLogitsEvaluationLoop(const LogitsEvalRequest &request,
         return false;
       }
       result->eval_time_ms += verify_ms;
-      if (!score_rows(pos, chunk_len)) {
+      if (!score_rows(*hooks.logits_buffer, pos, chunk_len)) {
         return false;
       }
       if (result->is_cancelled) {
@@ -339,7 +412,7 @@ bool RunLogitsEvaluationLoop(const LogitsEvalRequest &request,
         return false;
       }
       result->eval_time_ms += decode_ms;
-      if (!score_rows(pos, 1)) {
+      if (!score_rows(*hooks.logits_buffer, pos, 1)) {
         return false;
       }
       ++pos;

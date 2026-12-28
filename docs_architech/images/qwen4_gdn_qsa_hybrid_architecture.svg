@@ -1,0 +1,223 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 840" width="1400" height="840">
+  <defs>
+    <style>
+      .title { font: 700 22px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .subtitle { font: 400 13px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #475569; }
+      .sec { font: 700 15.5px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .btitle { font: 700 13px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .btext { font: 400 11.5px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #334155; }
+      .mono { font: 600 11px "JetBrains Mono", "Fira Code", monospace; fill: #1e293b; }
+      .badge { font: 700 11px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #ffffff; }
+      .small { font: 400 10.5px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #475569; }
+    </style>
+    <marker id="ag" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+    </marker>
+    <marker id="ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+    </marker>
+    <marker id="an" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <filter id="card" x="-4%" y="-4%" width="108%" height="108%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.07"/>
+    </filter>
+  </defs>
+
+  <rect width="1400" height="840" rx="16" fill="#f8fafc"/>
+  <text x="700" y="38" text-anchor="middle" class="title">Qwen4-35B-A3B 核心突破：Gated DeltaNet (GDN) + Qwen Sparse Attention (QSA) 3:1 混合注意力设计</text>
+  <text x="700" y="60" text-anchor="middle" class="subtitle">“线性注意力做全局压缩速记（O(1) 恒定内存）” + “稀疏全注意力做周期性精确翻书（2048 预算）” = 原生 100 万 Token 上下文</text>
+
+  <!-- ==================== LEFT PANEL: GATED DELTANET ==================== -->
+  <g transform="translate(24, 80)">
+    <rect width="664" height="492" rx="14" fill="#ffffff" stroke="#059669" stroke-width="2" filter="url(#card)"/>
+    <rect width="664" height="44" rx="14" fill="#d1fae5"/>
+    <rect y="32" width="664" height="12" fill="#d1fae5"/>
+    <text x="332" y="28" text-anchor="middle" class="sec" fill="#065f46">左侧：Gated DeltaNet 线性注意力（占 30 层 · 75%）</text>
+
+    <!-- Input -->
+    <rect x="192" y="58" width="280" height="32" rx="6" fill="#f0fdf4" stroke="#10b981"/>
+    <text x="332" y="79" text-anchor="middle" class="mono">block_input x_t [T, 2048]</text>
+    <line x1="332" y1="90" x2="332" y2="110" stroke="#059669" stroke-width="1.8" marker-end="url(#ag)"/>
+
+    <!-- 4 Projections -->
+    <rect x="20" y="114" width="214" height="48" rx="6" fill="#ecfdf5" stroke="#34d399"/>
+    <text x="127" y="133" text-anchor="middle" class="btitle">in_proj_qkv (2048→8192)</text>
+    <text x="127" y="151" text-anchor="middle" class="mono">Q(16H), K(16H), V(32H) × 128D</text>
+
+    <rect x="246" y="114" width="204" height="48" rx="6" fill="#ecfdf5" stroke="#34d399"/>
+    <text x="348" y="133" text-anchor="middle" class="btitle">in_proj_a &amp; in_proj_b</text>
+    <text x="348" y="151" text-anchor="middle" class="mono">衰减 α_t(32H), 写入率 β_t(32H)</text>
+
+    <rect x="462" y="114" width="182" height="48" rx="6" fill="#ecfdf5" stroke="#34d399"/>
+    <text x="553" y="133" text-anchor="middle" class="btitle">in_proj_z (2048→4096)</text>
+    <text x="553" y="151" text-anchor="middle" class="mono">输出门控 z_t (32H×128D)</text>
+
+    <!-- Conv1d + L2 Norm -->
+    <line x1="127" y1="162" x2="127" y2="182" stroke="#059669" stroke-width="1.8" marker-end="url(#ag)"/>
+    <rect x="20" y="186" width="214" height="46" rx="6" fill="#ffffff" stroke="#059669"/>
+    <text x="127" y="205" text-anchor="middle" class="btitle">CausalConv1d(k=4) + SiLU</text>
+    <text x="127" y="223" text-anchor="middle" class="mono">L2Norm(q_t), L2Norm(k_t)</text>
+
+    <!-- Decay & Beta transform -->
+    <line x1="348" y1="162" x2="348" y2="182" stroke="#059669" stroke-width="1.8" marker-end="url(#ag)"/>
+    <rect x="246" y="186" width="204" height="46" rx="6" fill="#ffffff" stroke="#059669"/>
+    <text x="348" y="204" text-anchor="middle" class="mono">g_t = -exp(A_log)·softplus(α+b)</text>
+    <text x="348" y="223" text-anchor="middle" class="mono">α_decay=exp(g_t), β=σ(β_t)</text>
+
+    <!-- Core Gated Delta Rule Box -->
+    <line x1="127" y1="232" x2="180" y2="254" stroke="#059669" stroke-width="2" marker-end="url(#ag)"/>
+    <line x1="348" y1="232" x2="300" y2="254" stroke="#059669" stroke-width="2" marker-end="url(#ag)"/>
+
+    <rect x="20" y="258" width="430" height="148" rx="10" fill="#ecfdf5" stroke="#059669" stroke-width="2"/>
+    <rect x="95" y="267" width="280" height="22" rx="11" fill="#059669"/>
+    <text x="235" y="282" text-anchor="middle" class="badge">核心机制：门控衰减 + Delta 误差精准擦写</text>
+
+    <text x="34" y="308" class="btitle" fill="#065f46">① 遗忘门衰减旧记忆（快速清空过时上下文）：</text>
+    <text x="44" y="325" class="mono">S_decayed = α_decay · S_{t-1}    (S ∈ R^{128×128} / head)</text>
+    <text x="34" y="346" class="btitle" fill="#065f46">② Delta 规则精准覆盖（只改与 k_t 相关的旧值）：</text>
+    <text x="44" y="363" class="mono">δ_t = β_t · (v_t - S_decayed · k_t)  →  S_t = S_decayed + δ_t · k_tᵀ</text>
+    <text x="34" y="384" class="btitle" fill="#065f46">③ 记忆查询输出：</text>
+    <text x="150" y="384" class="mono">o_t = (S_t · q_t) / √128</text>
+    <text x="34" y="400" class="small">Decode: 寄存器常驻 128×128 递推 ｜ Prefill: 64-tok Chunkwise WY/UT 并行</text>
+
+    <!-- Gate + Output -->
+    <path d="M 553 162 L 553 332 L 456 428" fill="none" stroke="#059669" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#ag)"/>
+    <line x1="235" y1="406" x2="235" y2="426" stroke="#059669" stroke-width="2" marker-end="url(#ag)"/>
+
+    <rect x="20" y="430" width="624" height="44" rx="8" fill="#f0fdf4" stroke="#10b981" stroke-width="1.6"/>
+    <text x="332" y="449" text-anchor="middle" class="mono">RMSNorm(o_t, dim=128)  →  o_t ⊙ Sigmoid(z_t)  →  out_proj(4096→2048)</text>
+    <text x="332" y="466" text-anchor="middle" class="small" fill="#047857">30 层 GDN 总状态恒定仅 62.8 MiB（与上下文长度 8K 还是 1M 完全无关！）</text>
+  </g>
+
+  <!-- ==================== RIGHT PANEL: QWEN SPARSE ATTENTION ==================== -->
+  <g transform="translate(712, 80)">
+    <rect width="664" height="492" rx="14" fill="#ffffff" stroke="#2563eb" stroke-width="2" filter="url(#card)"/>
+    <rect width="664" height="44" rx="14" fill="#dbeafe"/>
+    <rect y="32" width="664" height="12" fill="#dbeafe"/>
+    <text x="332" y="28" text-anchor="middle" class="sec" fill="#1d4ed8">右侧：Qwen Sparse Attention (QSA) 稀疏全注意力（占 10 层 · 25%）</text>
+
+    <!-- Input -->
+    <rect x="192" y="58" width="280" height="32" rx="6" fill="#eff6ff" stroke="#3b82f6"/>
+    <text x="332" y="79" text-anchor="middle" class="mono">block_input x_t [T, 2048]</text>
+
+    <!-- Branch to Main QKV vs Indexer -->
+    <path d="M 260 90 L 160 112" stroke="#2563eb" stroke-width="1.8" marker-end="url(#ab)"/>
+    <path d="M 404 90 L 496 112" stroke="#2563eb" stroke-width="1.8" marker-end="url(#ab)"/>
+
+    <!-- Left sub-branch: Main QKV -->
+    <rect x="20" y="116" width="290" height="94" rx="8" fill="#f8fafc" stroke="#60a5fa" stroke-width="1.5"/>
+    <text x="165" y="136" text-anchor="middle" class="btitle" fill="#1d4ed8">主注意力分支（8:1 GQA）</text>
+    <text x="165" y="154" text-anchor="middle" class="mono">q_proj(8192) → Split(Q 4096, Gate 4096)</text>
+    <text x="165" y="171" text-anchor="middle" class="mono">k_proj(512), v_proj(512)  [2KV × 256D]</text>
+    <text x="165" y="188" text-anchor="middle" class="mono">QK-RMSNorm → Partial M-RoPE(64/256)</text>
+    <text x="165" y="203" text-anchor="middle" class="small">写入完整 KV Cache [L, 2, 256]</text>
+
+    <!-- Right sub-branch: Weight-Free Indexer -->
+    <rect x="326" y="116" width="318" height="172" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8"/>
+    <rect x="372" y="124" width="226" height="20" rx="10" fill="#2563eb"/>
+    <text x="485" y="138" text-anchor="middle" class="badge">Stage-1：4Q / 1K 压缩索引器 (d=128)</text>
+    <text x="338" y="162" class="btitle">① 压缩缓存 (compress_ratio = 4)：</text>
+    <text x="344" y="179" class="mono">K_blk = MeanPool4(k_idx) → Norm → M-RoPE</text>
+    <text x="338" y="199" class="btitle">② 无权重打分（128-bit float4 单遍流式）：</text>
+    <text x="344" y="216" class="mono">Score(b) = Σ_{h=1..4} ReLU(q_h · K_blk[b]) / √128</text>
+    <text x="338" y="236" class="btitle">③ 20 轮并行二分 Top-K 选块 (总预算 512 块)：</text>
+    <!-- Block selection visual bar -->
+    <g transform="translate(340, 246)">
+      <rect x="0" y="0" width="32" height="22" rx="3" fill="#1d4ed8"/><text x="16" y="15" text-anchor="middle" class="badge" style="font-size:9px;">Sink</text>
+      <rect x="36" y="0" width="144" height="22" rx="3" fill="#bfdbfe" stroke="#3b82f6"/>
+      <rect x="52" y="3" width="12" height="16" rx="2" fill="#2563eb"/><rect x="86" y="3" width="12" height="16" rx="2" fill="#2563eb"/>
+      <rect x="128" y="3" width="12" height="16" rx="2" fill="#2563eb"/><rect x="156" y="3" width="12" height="16" rx="2" fill="#2563eb"/>
+      <text x="108" y="35" text-anchor="middle" class="small">Top-K 远距关键块 (252 块)</text>
+      <rect x="184" y="0" width="106" height="22" rx="3" fill="#0284c7"/><text x="237" y="15" text-anchor="middle" class="badge" style="font-size:9.5px;">Local 最近 256 块</text>
+    </g>
+
+    <!-- Arrows into Stage 2 -->
+    <line x1="165" y1="210" x2="165" y2="306" stroke="#2563eb" stroke-width="2" marker-end="url(#ab)"/>
+    <path d="M 485 288 L 485 332 L 320 332" fill="none" stroke="#2563eb" stroke-width="2" marker-end="url(#ab)"/>
+
+    <!-- Stage-2 Sparse Attention Box -->
+    <rect x="20" y="310" width="624" height="102" rx="10" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
+    <text x="332" y="332" text-anchor="middle" class="btitle" fill="#1e3a8a">Stage-2：Sparse GQA Attention（每 Query 最多计算 2048 个精选 KV Token！）</text>
+    <text x="36" y="354" class="mono">• 逻辑索引映射: pos = selected_blocks[idx / 4] * 4 + (idx % 4)  (+ 末尾 0..3 残余 Token)</text>
+    <text x="36" y="373" class="mono">• Decode 专核: Split-K (16 分区) + 8:1 GQA 共享 KV (kTileK=4 批量预取，KV 带宽降 8×)</text>
+    <text x="36" y="392" class="mono">• 复杂度从 O(L²) 降至 O(L · 2048) —— 100 万上下文仍像 2K 窗口一样快且不丢远距针！</text>
+
+    <line x1="332" y1="412" x2="332" y2="428" stroke="#2563eb" stroke-width="2" marker-end="url(#ab)"/>
+
+    <!-- Output Gate + O_proj -->
+    <rect x="20" y="430" width="624" height="44" rx="8" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.6"/>
+    <text x="332" y="449" text-anchor="middle" class="mono">attn_out ⊙ Sigmoid(attention_gate)  →  o_proj(4096 → 2048)</text>
+    <text x="332" y="466" text-anchor="middle" class="small" fill="#1d4ed8">仅 10 层需 KV Cache 且为 2 KV Heads，KV 占用比传统 40L MHA 狂降 32 倍！</text>
+  </g>
+
+  <!-- ==================== BOTTOM PANEL: 3:1 HYBRID CADENCE & 1M MEMORY COMPARISON ==================== -->
+  <g transform="translate(24, 592)">
+    <rect width="1352" height="224" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5" filter="url(#card)"/>
+    <rect width="1352" height="36" rx="14" fill="#f1f5f9"/>
+    <rect y="24" width="1352" height="12" fill="#f1f5f9"/>
+    <text x="24" y="24" class="sec">底部：为什么是 3:1 混合节奏？—— 40 层编排全景 &amp; 1M (1,048,576) 超长上下文显存实账对比</text>
+
+    <!-- 40-Layer Rhythm Strip (Showing first 3 cycles + ... + last cycle) -->
+    <text x="24" y="60" class="btitle">40 层排布节拍：10 组 × [ 3 层 GDN（流式提炼与上下文压缩） + 1 层 QSA（全局精准检索与纠偏）]</text>
+    <g transform="translate(24, 72)">
+      <!-- Cycle 0 -->
+      <rect x="0" y="0" width="46" height="34" rx="5" fill="#10b981"/><text x="23" y="21" text-anchor="middle" class="badge">L0 GDN</text>
+      <rect x="50" y="0" width="66" height="34" rx="5" fill="#db2777"/><text x="83" y="15" text-anchor="middle" class="badge">L1 GDN</text><text x="83" y="28" text-anchor="middle" class="badge" style="font-size:9px;">+20B PLE</text>
+      <rect x="120" y="0" width="46" height="34" rx="5" fill="#10b981"/><text x="143" y="21" text-anchor="middle" class="badge">L2 GDN</text>
+      <rect x="170" y="0" width="52" height="34" rx="5" fill="#2563eb"/><text x="196" y="21" text-anchor="middle" class="badge">L3 QSA</text>
+
+      <!-- Divider -->
+      <line x1="230" y1="2" x2="230" y2="32" stroke="#94a3b8" stroke-dasharray="3 2"/>
+
+      <!-- Cycle 1 -->
+      <rect x="238" y="0" width="46" height="34" rx="5" fill="#10b981"/><text x="261" y="21" text-anchor="middle" class="badge">L4 GDN</text>
+      <rect x="288" y="0" width="46" height="34" rx="5" fill="#10b981"/><text x="311" y="21" text-anchor="middle" class="badge">L5 GDN</text>
+      <rect x="338" y="0" width="46" height="34" rx="5" fill="#10b981"/><text x="361" y="21" text-anchor="middle" class="badge">L6 GDN</text>
+      <rect x="388" y="0" width="52" height="34" rx="5" fill="#2563eb"/><text x="414" y="21" text-anchor="middle" class="badge">L7 QSA</text>
+
+      <line x1="448" y1="2" x2="448" y2="32" stroke="#94a3b8" stroke-dasharray="3 2"/>
+
+      <!-- Cycle 2 -->
+      <rect x="456" y="0" width="46" height="34" rx="5" fill="#10b981"/><text x="479" y="21" text-anchor="middle" class="badge">L8 GDN</text>
+      <rect x="506" y="0" width="46" height="34" rx="5" fill="#10b981"/><text x="529" y="21" text-anchor="middle" class="badge">L9 GDN</text>
+      <rect x="556" y="0" width="50" height="34" rx="5" fill="#10b981"/><text x="581" y="21" text-anchor="middle" class="badge">L10 GDN</text>
+      <rect x="610" y="0" width="56" height="34" rx="5" fill="#2563eb"/><text x="638" y="21" text-anchor="middle" class="badge">L11 QSA</text>
+
+      <!-- Middle Cycles Summary -->
+      <rect x="676" y="0" width="374" height="34" rx="6" fill="#f1f5f9" stroke="#cbd5e1"/>
+      <text x="863" y="21" text-anchor="middle" class="mono">··· 重复 Cycle 3 ~ Cycle 8 (L12..L35，含 DFlash2 Tap 层 L19/23/27/31/35) ···</text>
+
+      <!-- Cycle 9 -->
+      <rect x="1060" y="0" width="54" height="34" rx="5" fill="#10b981"/><text x="1087" y="21" text-anchor="middle" class="badge">L36 GDN</text>
+      <rect x="1118" y="0" width="54" height="34" rx="5" fill="#10b981"/><text x="1145" y="21" text-anchor="middle" class="badge">L37 GDN</text>
+      <rect x="1176" y="0" width="54" height="34" rx="5" fill="#10b981"/><text x="1203" y="21" text-anchor="middle" class="badge">L38 GDN</text>
+      <rect x="1234" y="0" width="66" height="34" rx="5" fill="#2563eb"/><text x="1267" y="21" text-anchor="middle" class="badge">L39 QSA</text>
+    </g>
+
+    <!-- Memory comparison bars at 1M context -->
+    <g transform="translate(24, 120)">
+      <text x="0" y="14" class="btitle">1M (1,048,576) 上下文 BF16 状态/KV 显存占用对比：</text>
+
+      <text x="0" y="40" class="btext">传统 40L MHA (16H×256D)</text>
+      <rect x="195" y="26" width="440" height="20" rx="4" fill="#ef4444"/>
+      <text x="645" y="40" class="mono" fill="#dc2626">640.00 GiB（单机彻底 OOM）</text>
+
+      <text x="0" y="66" class="btext">纯 40L GQA (2KV×256D)</text>
+      <rect x="195" y="52" width="110" height="20" rx="4" fill="#f59e0b"/>
+      <text x="315" y="66" class="mono" fill="#b45309">80.00 GiB（每步全扫 1M KV，速度雪崩）</text>
+
+      <text x="0" y="92" class="btitle" fill="#047857">Qwen4 30×GDN + 10×QSA</text>
+      <rect x="195" y="78" width="38" height="20" rx="4" fill="#10b981"/>
+      <text x="243" y="91" class="mono" fill="#047857">20.37 GiB（10L QSA KV 20G + FP8 Index 0.31G + 30L GDN 仅 62.8 MiB）</text>
+      <text x="243" y="106" class="small" fill="#047857">且每步仅对精选 2048 Token 做稀疏注意，显存降 31×、长文解码几乎无掉速！</text>
+    </g>
+
+    <!-- Complementary summary box on right -->
+    <rect x="964" y="120" width="364" height="94" rx="8" fill="#f8fafc" stroke="#94a3b8"/>
+    <text x="978" y="140" class="btitle" fill="#0f172a">3:1 黄金配比的本质互补：</text>
+    <text x="978" y="159" class="btext">• 纯 GDN 痛点：固定 128×128 矩阵难存百万精确细节</text>
+    <text x="978" y="177" class="btext">• 纯 QSA 痛点：稀疏选块可能漏掉弥散型全局趋势</text>
+    <text x="978" y="195" class="btext">• 3:1 协同：GDN 持续压缩摘要，每 4 层 QSA 精准查原文</text>
+  </g>
+</svg>

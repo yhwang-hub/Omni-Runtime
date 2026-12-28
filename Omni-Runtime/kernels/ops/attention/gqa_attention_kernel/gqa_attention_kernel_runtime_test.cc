@@ -1193,6 +1193,109 @@ TEST_F(MixedAttentionBackendTest, Fp32StorageUsesFp16TensorAttentionIncludingHea
   }
 }
 
+TEST_F(GqaAttentionKernelTest, SplitKMultiQuery256AndBlackwellHalfMatchReference) {
+  ASSERT_TRUE(backend()->InitializeCompute());
+  constexpr int32_t kCapacity = 1033;
+  constexpr int32_t kHeads = 24;
+  constexpr int32_t kKvHeads = 4;
+  constexpr int32_t kRatio = kHeads / kKvHeads;
+  constexpr int32_t kHead = 256;
+  const auto key_f32 = test::BackendInput<float>(kCapacity * kKvHeads * kHead, 11);
+  const auto value_f32 = test::BackendInput<float>(key_f32.size(), 19);
+  std::vector<backend::Float16> key_f16(key_f32.size());
+  std::vector<backend::Float16> value_f16(value_f32.size());
+  std::vector<float> key_rounded(key_f32.size());
+  std::vector<float> value_rounded(value_f32.size());
+  for (size_t i = 0U; i < key_f32.size(); ++i) {
+    key_f16[i] = test::BackendValue<backend::Float16>(key_f32[i] * 0.5F);
+    value_f16[i] = test::BackendValue<backend::Float16>(value_f32[i] * 0.5F);
+    key_rounded[i] = test::BackendRound<backend::Float16>(key_f32[i] * 0.5F);
+    value_rounded[i] = test::BackendRound<backend::Float16>(value_f32[i] * 0.5F);
+  }
+  const auto k_buf = memory::Buffer::CreateDeviceBufferFromVector(backend(), key_f16);
+  const auto v_buf = memory::Buffer::CreateDeviceBufferFromVector(backend(), value_f16);
+  const auto pos_buf = memory::Buffer::CreateDeviceBuffer<int32_t>(backend(), 1U);
+  ASSERT_NE(k_buf, nullptr);
+  ASSERT_NE(v_buf, nullptr);
+  ASSERT_NE(pos_buf, nullptr);
+
+  const auto compute_ref = [&](const std::vector<float> &q_vec, const int32_t q_tokens,
+                               const int32_t base_pos) {
+    std::vector<float> expected(q_vec.size(), 0.0F);
+    for (int32_t qi = 0; qi < q_tokens; ++qi) {
+      const int32_t limit = std::min(kCapacity, base_pos + qi + 1);
+      for (int32_t h = 0; h < kHeads; ++h) {
+        const int32_t kvh = h / kRatio;
+        const size_t q_off = (static_cast<size_t>(qi) * kHeads + h) * kHead;
+        std::vector<double> scores(static_cast<size_t>(limit));
+        double max_s = -std::numeric_limits<double>::infinity();
+        for (int32_t s = 0; s < limit; ++s) {
+          const size_t k_off = (static_cast<size_t>(s) * kKvHeads + kvh) * kHead;
+          double dot = 0.0;
+          for (int32_t d = 0; d < kHead; ++d) {
+            dot += static_cast<double>(q_vec[q_off + d]) * static_cast<double>(key_rounded[k_off + d]);
+          }
+          scores[static_cast<size_t>(s)] = dot / 16.0;
+          max_s = std::max(max_s, scores[static_cast<size_t>(s)]);
+        }
+        double denom = 0.0;
+        for (double &sc : scores) {
+          sc = std::exp(sc - max_s);
+          denom += sc;
+        }
+        for (int32_t d = 0; d < kHead; ++d) {
+          double acc = 0.0;
+          for (int32_t s = 0; s < limit; ++s) {
+            const size_t v_off = (static_cast<size_t>(s) * kKvHeads + kvh) * kHead + d;
+            acc += scores[static_cast<size_t>(s)] * static_cast<double>(value_rounded[v_off]);
+          }
+          expected[q_off + d] = static_cast<float>(acc / denom);
+        }
+      }
+    }
+    return expected;
+  };
+
+  for (const int32_t q_tokens : {1, 8, 64}) {
+    SCOPED_TRACE(q_tokens);
+    const auto q_vec = test::BackendInput<float>(q_tokens * kHeads * kHead, 31 + q_tokens);
+    const auto q_buf = memory::Buffer::CreateDeviceBufferFromVector(backend(), q_vec);
+    const auto out_buf = memory::Buffer::CreateDeviceBuffer<float>(backend(), q_vec.size());
+    ASSERT_NE(q_buf, nullptr);
+    ASSERT_NE(out_buf, nullptr);
+    const int32_t init_pos = 0;
+    ASSERT_TRUE(pos_buf->CopyFromHost(&init_pos, sizeof(init_pos)));
+    const backend::Attention op{.query = q_buf->view(),
+                                .key_cache = k_buf->view(),
+                                .value_cache = v_buf->view(),
+                                .query_token_count = q_tokens,
+                                .query_head_count = kHeads,
+                                .key_value_head_count = kKvHeads,
+                                .cached_token_count = kCapacity,
+                                .start_position = 0,
+                                .head_dim = kHead,
+                                .is_causal = true,
+                                .output = out_buf->view(),
+                                .cache_position = pos_buf->view(),
+                                .is_fp16_attention = true,
+                                .is_fp16_key_value = true};
+    std::unique_ptr<backend::ExecutionPlan> plan;
+    ASSERT_TRUE(backend()->CreateExecutionPlan(backend::ScalarType::kFloat32,
+                                               std::vector<backend::ComputeOperation>{op},
+                                               out_buf->allocation(), &plan));
+    for (const int32_t base_pos : {0, 257, kCapacity - q_tokens}) {
+      SCOPED_TRACE(base_pos);
+      ASSERT_TRUE(pos_buf->CopyFromHost(&base_pos, sizeof(base_pos)));
+      std::vector<float> actual(q_vec.size());
+      double elapsed_ms = 0.0;
+      ASSERT_TRUE(plan->Run(actual.size() * sizeof(float), actual.data(), &elapsed_ms));
+      const auto expected = compute_ref(q_vec, q_tokens, base_pos);
+      const float tol = q_tokens <= 8 ? 2.0e-4F : 5.0e-3F;
+      test::ExpectBackendClose(actual, expected, {tol, tol});
+    }
+  }
+}
+
 TYPED_TEST(AttentionBackendTest, GroupedCausalPrefillAndResidentDecodeMatchReference) {
   for (const auto shape : {std::array<int32_t, 2U>{4, 72}, std::array<int32_t, 2U>{8, 128}}) {
     const int32_t kQueryHeads = shape[0];

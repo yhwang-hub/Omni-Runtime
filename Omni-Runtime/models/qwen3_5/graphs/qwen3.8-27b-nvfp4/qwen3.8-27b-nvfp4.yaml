@@ -14,7 +14,6 @@ vision:
     patch_size: patch_size
     destination: vision_patches
   - op: PairedPatchEmbedding
-    is_fp16_projection: true
     input: vision_patches
     first_weight: v.patch_embd.weight
     second_weight: v.patch_embd.weight.1
@@ -26,7 +25,6 @@ vision:
     spatial_patch: patch_size
     output: vision_patch_embedding
   - op: GridPositionEmbedding
-    is_ggml_interpolation: true
     input: vision_patch_embedding
     position_weight: v.position_embd.weight
     grid_height: grid_height
@@ -39,7 +37,6 @@ vision:
     as: vision_layer
     body:
       - op: LayerNorm
-        is_ggml_normalization: true
         input: vision_hidden
         weight: "v.blk.{vision_layer}.ln1.weight"
         bias: "v.blk.{vision_layer}.ln1.bias"
@@ -47,24 +44,16 @@ vision:
         hidden_size: v_hidden
         epsilon: v_epsilon
         output: vision_normalized
-      - op: QuantizedLinear
+      - op: Linear
         input: vision_normalized
         weight: "v.blk.{vision_layer}.attn_qkv.weight"
-        weight_type: "v.blk.{vision_layer}.attn_qkv.weight.type"
-        weight_scale: 1
+        bias: "v.blk.{vision_layer}.attn_qkv.bias"
+        is_float_bias: false
         rows: v_tokens
         inner: v_hidden
         columns: v_qkv
         output: vision_qkv
-      - op: Bias
-        input: vision_qkv
-        bias: "v.blk.{vision_layer}.attn_qkv.bias"
-        element_count: v_qkv_values
-        row_size: v_qkv
-        output: vision_qkv
       - op: GridQkvRope
-        is_fp16_key_value: true
-        is_ggml_rope: true
         qkv: vision_qkv
         token_count: v_tokens
         grid_height: grid_height
@@ -76,8 +65,6 @@ vision:
         key: vision_key
         value: vision_value
       - op: Attention
-        is_fp16_attention: true
-        is_fp16_key_value: true
         query: vision_query
         key_cache: vision_key
         value_cache: vision_value
@@ -89,24 +76,21 @@ vision:
         head_dim: v_head_size
         is_causal: false
         output: vision_attention
-      - op: QuantizedLinear
+      - op: Linear
         input: vision_attention
         weight: "v.blk.{vision_layer}.attn_out.weight"
-        weight_type: "v.blk.{vision_layer}.attn_out.weight.type"
-        weight_scale: 1
+        bias: "v.blk.{vision_layer}.attn_out.bias"
+        is_float_bias: false
         rows: v_tokens
         inner: v_hidden
         columns: v_hidden
         output: vision_projected
-      - op: BiasResidual
-        input: vision_projected
-        bias: "v.blk.{vision_layer}.attn_out.bias"
-        residual: vision_hidden
+      - op: Add
+        lhs: vision_projected
+        rhs: vision_hidden
         element_count: v_hidden_values
-        row_size: v_hidden
         output: vision_residual
       - op: LayerNorm
-        is_ggml_normalization: true
         input: vision_residual
         weight: "v.blk.{vision_layer}.ln2.weight"
         bias: "v.blk.{vision_layer}.ln2.bias"
@@ -114,41 +98,36 @@ vision:
         hidden_size: v_hidden
         epsilon: v_epsilon
         output: vision_normalized
-      - op: QuantizedLinear
+      - op: Linear
         input: vision_normalized
         weight: "v.blk.{vision_layer}.ffn_up.weight"
-        weight_type: "v.blk.{vision_layer}.ffn_up.weight.type"
-        weight_scale: 1
+        bias: "v.blk.{vision_layer}.ffn_up.bias"
+        is_float_bias: false
         rows: v_tokens
         inner: v_hidden
         columns: v_ffn
         output: vision_feed_forward
       - op: GeluBias
-        is_ggml_gelu: true
         input: vision_feed_forward
-        bias: "v.blk.{vision_layer}.ffn_up.bias"
         element_count: v_ffn_values
         row_size: v_ffn
         is_approximate: true
         output: vision_feed_forward
-      - op: QuantizedLinear
+      - op: Linear
         input: vision_feed_forward
         weight: "v.blk.{vision_layer}.ffn_down.weight"
-        weight_type: "v.blk.{vision_layer}.ffn_down.weight.type"
-        weight_scale: 1
+        bias: "v.blk.{vision_layer}.ffn_down.bias"
+        is_float_bias: false
         rows: v_tokens
         inner: v_ffn
         columns: v_hidden
         output: vision_projected
-      - op: BiasResidual
-        input: vision_projected
-        bias: "v.blk.{vision_layer}.ffn_down.bias"
-        residual: vision_residual
+      - op: Add
+        lhs: vision_projected
+        rhs: vision_residual
         element_count: v_hidden_values
-        row_size: v_hidden
         output: vision_hidden
   - op: LayerNorm
-    is_ggml_normalization: true
     input: vision_hidden
     weight: v.post_ln.weight
     bias: v.post_ln.bias
@@ -156,37 +135,29 @@ vision:
     hidden_size: v_hidden
     epsilon: v_epsilon
     output: vision_normalized
-  - op: QuantizedLinear
+  - op: Linear
     input: vision_normalized
     weight: mm.0.weight
-    weight_type: mm.0.weight.type
-    weight_scale: 1
+    bias: mm.0.bias
+    is_float_bias: false
     rows: merged_tokens
     inner: merged_hidden
     columns: merged_hidden
     output: vision_qkv
   - op: GeluBias
-    is_ggml_gelu: true
     input: vision_qkv
-    bias: mm.0.bias
     element_count: merged_values
     row_size: merged_hidden
     is_approximate: true
     output: vision_qkv
-  - op: QuantizedLinear
+  - op: Linear
     input: vision_qkv
     weight: mm.2.weight
-    weight_type: mm.2.weight.type
-    weight_scale: 1
+    bias: mm.2.bias
+    is_float_bias: false
     rows: merged_tokens
     inner: merged_hidden
     columns: projection_size
-    output: image_embedding
-  - op: Bias
-    input: image_embedding
-    bias: mm.2.bias
-    element_count: embedding_values
-    row_size: projection_size
     output: image_embedding
 
 embedding:
@@ -204,9 +175,9 @@ language:
     as: layer
     body:
       - op: RmsNorm
-        is_ggml_normalization: true
         input: hidden
         weight: "blk.{layer}.attn_norm.weight"
+        is_float_weight: true
         rows: tokens
         hidden_size: hidden_size
         epsilon: epsilon
@@ -301,7 +272,6 @@ language:
             epsilon: epsilon
             output: delta
           - op: RmsNorm
-            is_ggml_normalization: true
             input: delta
             weight: "blk.{layer}.ssm_norm.weight"
             rows: recurrent_rows
@@ -390,17 +360,17 @@ language:
             query: query
             gate: attention_gate
           - op: RmsNorm
-            is_ggml_normalization: true
             input: query
             weight: "blk.{layer}.attn_q_norm.weight"
+            is_float_weight: true
             rows: query_rows
             hidden_size: head_size
             epsilon: epsilon
             output: query_normed
           - op: RmsNorm
-            is_ggml_normalization: true
             input: key
             weight: "blk.{layer}.attn_k_norm.weight"
+            is_float_weight: true
             rows: kv_rows
             hidden_size: head_size
             epsilon: epsilon
@@ -421,8 +391,6 @@ language:
             query_output: query
             key_output: key
           - op: StoreKvCache
-            is_fp16_cache: true
-            is_fp16_key_value: true
             key: key
             value: value
             token_count: tokens
@@ -433,12 +401,9 @@ language:
             value_cache: value_cache
             cache_position: attention_position
           - op: Attention
-            is_fp16_attention: true
-            is_fp16_key_value: true
             query: query
             key_cache: key_cache
             value_cache: value_cache
-            is_ggml_softmax: true
             query_token_count: tokens
             query_head_count: query_heads
             key_value_head_count: kv_heads
@@ -447,7 +412,6 @@ language:
             head_dim: head_size
             is_causal: true
             output: attention
-            decode_partials: decode_partials
             cache_position: attention_position
           - op: SigmoidGate
             input: attention
@@ -479,10 +443,10 @@ language:
             activation_scales: attention_scales
             activation_block_size: 32
       - op: ResidualRmsNorm
-        is_ggml_normalization: true
         input: projected
         residual: hidden
         weight: "blk.{layer}.post_attention_norm.weight"
+        is_float_weight: true
         rows: tokens
         hidden_size: hidden_size
         epsilon: epsilon
@@ -578,9 +542,9 @@ language:
 
 sampling:
   - op: RmsNorm
-    is_ggml_normalization: true
     input: sample_hidden
     weight: output_norm.weight
+    is_float_weight: true
     rows: sample_rows
     hidden_size: hidden_size
     epsilon: epsilon

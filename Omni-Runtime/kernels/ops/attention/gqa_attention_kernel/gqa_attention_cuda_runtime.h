@@ -3,6 +3,7 @@
 #include "Omni-Runtime/backend/backend_define.h"
 
 #include "Omni-Runtime/backend/backend_cuda_utils.h"
+#include "Omni-Runtime/kernels/api/kernel_workspace.h"
 #include "Omni-Runtime/kernels/backends/cuda/cuda_kernel_runtime.h"
 #include "kernels/ops/attention/flash_attention_v4_kernel/flash_attention_v4_cuda_runtime.h"
 
@@ -253,7 +254,87 @@ template <typename T> struct CudaOperator<T, backend::Attention> final {
       }
       return LaunchHalf<256, 32, 1>(parameters);
     }
+    const int32_t ratio = args.query_head_count / args.key_value_head_count;
+    const bool use_splitk_mq256 =
+        !args.is_ggml_softmax && args.is_causal && args.head_dim == 256 && ratio >= 1 &&
+        ratio <= 8 &&
+        ((args.is_fp16_key_value && args.query_token_count >= 1 && args.query_token_count <= 8) ||
+         (std::is_same_v<T, backend::BFloat16> && !args.decode_partials.IsValid() &&
+          args.cache_position.IsValid() && args.query_token_count >= 1 &&
+          args.query_token_count <= 8 &&
+          (args.query_token_count >= 2 || args.key_value_head_count >= 4)));
+    if (use_splitk_mq256) {
+      const int32_t partition_cap =
+          args.cache_position.IsValid()
+              ? 24
+              : std::min(24, std::max(1, (args.cached_token_count + 255) / 256));
+      const uint64_t partial_bytes =
+          8ULL * static_cast<uint64_t>(args.query_head_count) * 24ULL * 258ULL * sizeof(float);
+      const std::string partials_tag =
+          "gqa_splitk_mq256_partials_h" + std::to_string(args.query_head_count);
+      backend::DeviceView partials_view;
+      auto &arena = api::KernelWorkspaceArena::DefaultCudaArena();
+      OMNI_RETURN_VAL_IF(!arena.AcquireWorkspace(partials_tag, partial_bytes, &partials_view),
+                         false);
+      float *const partials_ptr = backend::cuda_internal::CudaAddress<float>(partials_view);
+      const uint32_t num_q_groups = static_cast<uint32_t>((args.query_token_count + 3) / 4);
+      const std::string include = "kernels/ops/attention/gqa_attention_kernel/decode_attention.cuh";
+      const std::string split_src =
+          args.is_fp16_key_value
+              ? CudaKernelRuntime::MakeKernelSource<T, 1>(
+                    include,
+                    "omni_runtime::kernels::gqa_attention_kernel::SplitKMultiQueryDecode256Impl")
+              : CudaKernelRuntime::MakeKernelSource<T, 0>(
+                    include,
+                    "omni_runtime::kernels::gqa_attention_kernel::SplitKMultiQueryDecode256Impl");
+      OMNI_RETURN_VAL_IF(
+          !CudaKernelRuntime::CompileAndLaunch(
+              "gqa_splitk_mq256_split", split_src,
+              {.grid_dim = {num_q_groups, static_cast<uint32_t>(args.key_value_head_count),
+                            static_cast<uint32_t>(partition_cap)},
+               .block_dim = {32U, 8U, 1U},
+               .shared_memory_bytes = 0},
+              static_cast<const T *>(parameters.query), parameters.key_cache,
+              parameters.value_cache, args.query_token_count, args.query_head_count,
+              args.key_value_head_count, args.cached_token_count, args.start_position,
+              partition_cap, parameters.cache_position, partials_ptr),
+          false);
+      return CudaKernelRuntime::CompileAndLaunch(
+          "gqa_splitk_mq256_merge",
+          CudaKernelRuntime::MakeKernelSource<T>(
+              include,
+              "omni_runtime::kernels::gqa_attention_kernel::MergeSplitKMultiQuery256Impl"),
+          {.grid_dim = {static_cast<uint32_t>(args.query_head_count),
+                        static_cast<uint32_t>(args.query_token_count), 1U},
+           .block_dim = {256U, 1U, 1U},
+           .shared_memory_bytes = 0},
+          partials_ptr, args.query_token_count, args.query_head_count, args.cached_token_count,
+          args.start_position, partition_cap, parameters.cache_position,
+          static_cast<T *>(parameters.output));
+    }
     if (args.is_fp16_attention && args.query_token_count > 1) {
+      if (args.head_dim == 256 && args.is_fp16_key_value && CudaKernelRuntime::HasSm120()) {
+        constexpr int32_t kDimensions = 256;
+        constexpr int32_t kKeys = 32;
+        constexpr int32_t kStages = 2;
+        constexpr int32_t kSharedBytes =
+            2 * kStages * kKeys * (kDimensions + 8) * static_cast<int32_t>(sizeof(uint16_t));
+        return CudaKernelRuntime::CompileAndLaunch(
+            "blackwell_half_attention_256",
+            CudaKernelRuntime::MakeKernelSource<T, kDimensions, kKeys, kStages>(
+                "kernels/ops/attention/flash_attention_v4_kernel/flash_attention_v4_kernel.cuh",
+                "omni_runtime::kernels::flash_attention_v4_kernel::BlackwellHalfAttentionImpl"),
+            {.grid_dim = {(static_cast<uint32_t>(args.query_token_count) + 63U) / 64U,
+                          static_cast<uint32_t>(args.query_head_count), 1U},
+             .block_dim = {128U, 1U, 1U},
+             .shared_memory_bytes = kSharedBytes},
+            static_cast<const T *>(parameters.query),
+            static_cast<const __half *>(parameters.key_cache),
+            static_cast<const __half *>(parameters.value_cache), args.query_token_count,
+            args.query_head_count, args.key_value_head_count, args.cached_token_count,
+            args.start_position, args.head_dim, args.is_causal, parameters.cache_position,
+            static_cast<T *>(parameters.output));
+      }
       if (args.head_dim <= 80) {
         return LaunchHalf<80, 64, 0>(parameters);
       }
@@ -261,6 +342,30 @@ template <typename T> struct CudaOperator<T, backend::Attention> final {
                                   : LaunchHalf<256, 32, 0>(parameters);
     }
     if constexpr (std::is_same_v<T, backend::BFloat16>) {
+      if (args.is_causal && args.head_dim == 256 && args.query_token_count > 8 &&
+          CudaKernelRuntime::HasSm120() &&
+          (args.cache_position.IsValid() || args.key_value_head_count >= 4)) {
+        constexpr int32_t kDimensions = 256;
+        constexpr int32_t kKeys = 32;
+        constexpr int32_t kStages = 2;
+        constexpr int32_t kSharedBytes =
+            2 * kStages * kKeys * (kDimensions + 8) * static_cast<int32_t>(sizeof(uint16_t));
+        return CudaKernelRuntime::CompileAndLaunch(
+            "blackwell_bf16_attention_256",
+            CudaKernelRuntime::MakeKernelSource<T, kDimensions, kKeys, kStages>(
+                "kernels/ops/attention/flash_attention_v4_kernel/flash_attention_v4_kernel.cuh",
+                "omni_runtime::kernels::flash_attention_v4_kernel::BlackwellAttentionImpl"),
+            {.grid_dim = {(static_cast<uint32_t>(args.query_token_count) + 63U) / 64U,
+                          static_cast<uint32_t>(args.query_head_count), 1U},
+             .block_dim = {128U, 1U, 1U},
+             .shared_memory_bytes = kSharedBytes},
+            static_cast<const T *>(parameters.query),
+            static_cast<const T *>(parameters.key_cache),
+            static_cast<const T *>(parameters.value_cache), args.query_token_count,
+            args.query_head_count, args.key_value_head_count, args.cached_token_count,
+            args.start_position, args.head_dim, args.is_causal, parameters.cache_position,
+            static_cast<T *>(parameters.output));
+      }
       const bool is_vision =
           !args.is_causal && !args.cache_position.IsValid() && args.head_dim == 72 &&
           args.query_head_count == args.key_value_head_count &&

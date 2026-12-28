@@ -2,14 +2,16 @@
 
 #include <array>
 #include <memory>
+#include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "Omni-Runtime/backend/backend.h"
-#include "Omni-Runtime/memory/buffer.h"
 #include "Omni-Runtime/inference/executor/model_executor.h"
 #include "Omni-Runtime/inference/inference_graph/operator_graph.h"
+#include "Omni-Runtime/inference/sampling/sampler.h"
+#include "Omni-Runtime/memory/buffer.h"
 #include "Omni-Runtime/models/components/qwen_multimodal/processor_define.h"
 #include "Omni-Runtime/models/qwen3_5/dspine_drafter.h"
 
@@ -27,16 +29,17 @@ public:
 
 private:
   static constexpr int32_t kPrefillBatchTokens = 512;
+  static constexpr int32_t kEvalLogitsBatchTokens = 128;
   static constexpr int32_t kMaxVerifyTokens = 8;
   static constexpr size_t kMaxPrefixCheckpoints = 4U;
+  static constexpr size_t kMaxVisionPlanCacheEntries = 24U;
+  static constexpr size_t kMaxVisionSeenKeys = 64U;
 
   struct LayerState final {
     memory::BufferPtr key;
     memory::BufferPtr value;
     memory::BufferPtr convolution;
     memory::BufferPtr recurrent;
-    memory::BufferPtr backup_convolution;
-    memory::BufferPtr backup_recurrent;
     memory::BufferPtr verify_qkv;
     memory::BufferPtr verify_alpha;
     memory::BufferPtr verify_beta;
@@ -46,13 +49,14 @@ private:
     std::vector<int32_t> tokens;
     std::string image_path;
     int32_t next_rope_position = 0;
-    std::vector<memory::BufferPtr> conv_states;
-    std::vector<memory::BufferPtr> recurrent_states;
+    memory::BufferPtr recurrent_state_snapshot;
     DSpineDrafter::StateSnapshot dspine_snapshot;
     bool has_dspine = false;
   };
 
   struct RequestState final {
+    memory::BufferPtr recurrent_state_arena;
+    memory::BufferPtr backup_recurrent_state_arena;
     std::vector<LayerState> layers;
     int32_t used_token_count = 0;
     int32_t next_rope_position = 0;
@@ -67,6 +71,10 @@ private:
     ImageSize cached_input_image_size;
     ImageSize cached_resized_image_size;
     std::vector<PrefixCheckpoint> checkpoints;
+    bool is_evaluating_logits = false;
+    bool is_stochastic_sampling = false;
+    SamplingConfig sampling_config;
+    std::vector<uint8_t> present_tokens_host;
   };
 
   struct VisionPlanKey final {
@@ -82,24 +90,46 @@ private:
     }
   };
 
+  struct VisionPlanEntry final {
+    VisionPlanKey key;
+    std::unique_ptr<backend::ExecutionPlan> plan;
+  };
+
   struct ExecutionContext final {
     std::shared_ptr<backend::Backend> backend;
     std::unique_ptr<backend::EventTimer> timer;
     std::unordered_map<std::string, memory::BufferPtr> buffers;
     size_t gpu_memory_bytes = 0U;
     std::unique_ptr<backend::ExecutionPlan> decode_plan;
+    std::unique_ptr<backend::ExecutionPlan> prefill_plan_512;
+    std::unique_ptr<backend::ExecutionPlan> prefill_plan_512_no_sample;
+    std::vector<backend::ComputeNode> prefill_embedding_512;
+    std::unique_ptr<backend::ExecutionPlan> eval_lang_plan_128;
+    std::vector<backend::ComputeNode> eval_embedding_128;
     std::array<std::unique_ptr<backend::ExecutionPlan>, kMaxVerifyTokens + 1> verify_plans;
-    VisionPlanKey vision_plan_key;
-    std::unique_ptr<backend::ExecutionPlan> vision_plan;
+    std::array<std::unique_ptr<backend::ExecutionPlan>, kMaxVerifyTokens> replay_plans;
+    std::vector<VisionPlanEntry> vision_plan_cache;
+    std::vector<VisionPlanKey> vision_seen_keys;
     std::unique_ptr<DSpineDrafter> dspine;
   };
 
   bool RunDecodeStep(int32_t *const token, double *const elapsed_ms);
+  bool PrepareGpuSampling(const SamplingConfig &sampling_config, const uint64_t seed);
+  bool MarkPresentTokenOnGpu(const int32_t token_id);
+  bool SampleTokensOnGpu(const int32_t rows, const int32_t *const draft_tokens,
+                         int32_t *const sampled_tokens);
+  bool SamplePendingTokenFromLogits(const SamplingConfig &sampling_config,
+                                    std::vector<uint8_t> *const present_tokens,
+                                    std::vector<float> *const logits_host,
+                                    std::mt19937_64 *const rng, int32_t *const token);
   bool EvaluateLogits(const LogitsEvalRequest &request, LogitsEvalResult *const output);
+  bool EvalLogitsChunk(const std::vector<int32_t> &chunk_tokens, const int32_t start_pos,
+                       memory::Buffer *const eval_logits_buffer, double *const elapsed_ms);
   bool RunVerifyStep(const std::vector<int32_t> &input_tokens,
                      std::vector<int32_t> *const predictions, double *const elapsed_ms);
   bool CommitVerifyStep(const int32_t accepted_step_count, const int32_t next_token);
   bool PrepareVerifyPlan(const int32_t token_count);
+  bool PrepareReplayPlan(const int32_t step_count);
   bool BackupRecurrentStates();
   bool ReplayRecurrentStates(const int32_t step_count);
   bool SavePrefixCheckpoint(const std::vector<int32_t> &tokens, const std::string &image_path,
@@ -114,8 +144,10 @@ private:
                int32_t *const next_token, GenerationResult *const result);
   bool MakeLanguageNodes(const int32_t tokens, const int32_t start, const bool is_decode,
                          const bool is_verify, std::vector<backend::ComputeNode> *const embedding,
-                         std::vector<backend::ComputeNode> *const nodes);
+                         std::vector<backend::ComputeNode> *const nodes,
+                         const bool include_sampling = true);
   bool PrepareDecode();
+  bool WarmupPrefillKernels();
   bool BindLayer(const int32_t layer, const bool is_verify,
                  OperatorGraphBindings *const bindings) const;
   OperatorGraphBindings Bindings() const;

@@ -201,6 +201,10 @@ bool DSpineDrafter::Init(const std::shared_ptr<backend::Backend> &backend,
   buffers_.clear();
   rings_.clear();
   draft_plan_.reset();
+  append_tapped_view_ = backend::DeviceView{};
+  for (auto &plan : append_plans_) {
+    plan.reset();
+  }
 
   const auto &c = model_.config();
   const size_t bf16 = sizeof(uint16_t);
@@ -329,11 +333,150 @@ bool DSpineDrafter::RestoreState(const StateSnapshot &snapshot) {
   return true;
 }
 
+bool DSpineDrafter::AdvanceRingPositionOnly(const int32_t token_count) {
+  OMNI_RETURN_VAL_IF(token_count < 0, SetError("invalid DSpine AdvanceRingPositionOnly count"));
+  if (token_count == 0) {
+    return true;
+  }
+  ring_position_host_ += token_count;
+  OMNI_RETURN_VAL_IF(!buffers_.at("ring_position")
+                          ->CopyFromHost(&ring_position_host_, sizeof(ring_position_host_)),
+                     SetError("failed to advance DSpine ring position"));
+  return true;
+}
+
+bool DSpineDrafter::PrepareAppendPlan(const backend::DeviceView &tapped_hidden,
+                                      const int32_t count) {
+  OMNI_RETURN_VAL_IF(count <= 0 || count > kMaxAppendGraphTokens,
+                     SetError("invalid DSpine append plan count"));
+  if (append_tapped_view_.data != tapped_hidden.data ||
+      append_tapped_view_.offset_bytes != tapped_hidden.offset_bytes) {
+    for (auto &plan : append_plans_) {
+      plan.reset();
+    }
+    append_tapped_view_ = tapped_hidden;
+  }
+  auto &plan = append_plans_[static_cast<size_t>(count)];
+  if (plan != nullptr) {
+    return true;
+  }
+  const auto &c = model_.config();
+  const int32_t concat_dim = static_cast<int32_t>(c.target_layer_ids.size()) * c.hidden_size;
+  const int32_t kv_dim = c.kv_head_count * c.head_dim;
+  const size_t row_bytes = static_cast<size_t>(concat_dim) * sizeof(uint16_t);
+  const backend::DeviceView slice =
+      tapped_hidden.Slice(0U, static_cast<size_t>(count) * row_bytes);
+
+  std::vector<backend::ComputeOperation> ops;
+  ops.emplace_back(backend::QuantizeActivation{.input = slice,
+                                               .weight_type = 8,
+                                               .rows = count,
+                                               .columns = concat_dim,
+                                               .is_decode = true,
+                                               .output = BufferView("fc_q8"),
+                                               .scales = BufferView("fc_scales"),
+                                               .is_ggml_rounding = false,
+                                               .is_packed_nvfp4 = false,
+                                               .is_packed_q8 = true});
+  ops.emplace_back(backend::QuantizedLinear{.input = BufferView("fc_q8"),
+                                            .weight = WeightView("dspine.fc.weight"),
+                                            .weight_type = 8,
+                                            .weight_scale = 1.0F,
+                                            .rows = count,
+                                            .inner = concat_dim,
+                                            .columns = c.hidden_size,
+                                            .output = BufferView("ctx_hidden"),
+                                            .activation_scales = BufferView("fc_scales"),
+                                            .activation_block_size = 32,
+                                            .is_packed_nvfp4 = false,
+                                            .is_ggml_split_k = false,
+                                            .is_packed_q8 = true,
+                                            .is_soa_weight = true});
+  ops.emplace_back(backend::RmsNorm{.input = BufferView("ctx_hidden"),
+                                    .weight = WeightView("dspine.hidden_norm.weight"),
+                                    .rows = count,
+                                    .hidden_size = c.hidden_size,
+                                    .epsilon = c.rms_norm_epsilon,
+                                    .output = BufferView("ctx_hidden"),
+                                    .is_ggml_normalization = false,
+                                    .is_float_weight = true});
+  ops.emplace_back(backend::QuantizeActivation{.input = BufferView("ctx_hidden"),
+                                               .weight_type = 8,
+                                               .rows = count,
+                                               .columns = c.hidden_size,
+                                               .is_decode = true,
+                                               .output = BufferView("ctx_q8"),
+                                               .scales = BufferView("ctx_scales"),
+                                               .is_ggml_rounding = false,
+                                               .is_packed_nvfp4 = false,
+                                               .is_packed_q8 = true});
+  for (int32_t layer = 0; layer < c.layer_count; ++layer) {
+    const std::string prefix = "dspine.blk." + std::to_string(layer) + ".";
+    const auto &ring = rings_[static_cast<size_t>(layer)];
+    ops.emplace_back(backend::QuantizedLinear{.input = BufferView("ctx_q8"),
+                                              .weight = WeightView(prefix + "attn_k.weight"),
+                                              .weight_type = 8,
+                                              .weight_scale = 1.0F,
+                                              .rows = count,
+                                              .inner = c.hidden_size,
+                                              .columns = kv_dim,
+                                              .output = BufferView("ctx_k"),
+                                              .activation_scales = BufferView("ctx_scales"),
+                                              .activation_block_size = 32,
+                                              .is_packed_nvfp4 = false,
+                                              .is_ggml_split_k = false,
+                                              .is_packed_q8 = true,
+                                              .is_soa_weight = true});
+    ops.emplace_back(backend::QuantizedLinear{.input = BufferView("ctx_q8"),
+                                              .weight = WeightView(prefix + "attn_v.weight"),
+                                              .weight_type = 8,
+                                              .weight_scale = 1.0F,
+                                              .rows = count,
+                                              .inner = c.hidden_size,
+                                              .columns = kv_dim,
+                                              .output = BufferView("ctx_v"),
+                                              .activation_scales = BufferView("ctx_scales"),
+                                              .activation_block_size = 32,
+                                              .is_packed_nvfp4 = false,
+                                              .is_ggml_split_k = false,
+                                              .is_packed_q8 = true,
+                                              .is_soa_weight = true});
+    ops.emplace_back(backend::DSpineContextRopeCache{.key = BufferView("ctx_k"),
+                                                     .value = BufferView("ctx_v"),
+                                                     .key_weight =
+                                                         WeightView(prefix + "attn_k_norm.weight"),
+                                                     .ring_position = BufferView("ring_position"),
+                                                     .key_cache = ring.key_cache->view(),
+                                                     .value_cache = ring.value_cache->view(),
+                                                     .token_count = count,
+                                                     .kv_heads = c.kv_head_count,
+                                                     .head_dim = c.head_dim,
+                                                     .sliding_window = c.sliding_window,
+                                                     .epsilon = c.rms_norm_epsilon,
+                                                     .frequency_base = c.rope_theta});
+  }
+  backend::Allocation readback = buffers_.at("ring_position")->allocation();
+  readback.size_bytes = sizeof(int32_t);
+  OMNI_RETURN_VAL_IF(!backend_->CreateExecutionPlan(backend::ScalarType::kBFloat16, ops, readback,
+                                                    &plan),
+                     SetError("failed to capture DSpine resident append plan"));
+  return true;
+}
+
 bool DSpineDrafter::AppendContext(const backend::DeviceView &tapped_hidden,
                                   const int32_t token_count) {
   OMNI_RETURN_VAL_IF(token_count < 0, SetError("invalid DSpine context token count"));
   if (token_count == 0) {
     return true;
+  }
+  if (token_count <= kMaxAppendGraphTokens && tapped_hidden.offset_bytes == 0U) {
+    OMNI_RETURN_VAL_IF(!PrepareAppendPlan(tapped_hidden, token_count), false);
+    double elapsed_ms = 0.0;
+    int32_t dummy_pos = 0;
+    OMNI_RETURN_VAL_IF(!append_plans_[static_cast<size_t>(token_count)]->Run(
+                           sizeof(dummy_pos), &dummy_pos, &elapsed_ms),
+                       SetError("DSpine resident append plan execution failed"));
+    return AdvanceRingPositionOnly(token_count);
   }
   const auto &c = model_.config();
   const int32_t concat_dim = static_cast<int32_t>(c.target_layer_ids.size()) * c.hidden_size;

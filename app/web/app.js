@@ -774,6 +774,13 @@
     }
     $("archName").textContent = data.architecture || "native";
     $("backendName").textContent = data.backend || "cuda";
+    const archLower = String(data.architecture || "").toLowerCase();
+    const modelLower = String(state.model || "").toLowerCase();
+    const draftLabel =
+      archLower === "qwen35" || modelLower.startsWith("qwen3.8")
+        ? "DSpine Spec"
+        : "DFlash2 Spec";
+    $("draftBadge").textContent = draftLabel;
     $("draftBadge").style.display = data.has_draft ? "inline-block" : "none";
     syncContextTierUI();
     updateContextBar(activeSession());

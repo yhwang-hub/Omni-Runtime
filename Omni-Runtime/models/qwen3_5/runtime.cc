@@ -40,13 +40,19 @@ bool Qwen35Executor::AllocateStorage() {
       {"positions", batch * 3U * sizeof(int32_t)},
       {"cache_position", sizeof(int32_t)},
       {"sample", static_cast<size_t>(kMaxVerifyTokens) * sizeof(int32_t)},
+      {"sampling_params", 2U * sizeof(float)},
+      {"sampling_seed", sizeof(uint64_t)},
+      {"sampling_step", sizeof(int32_t)},
+      {"sampling_draft_tokens", static_cast<size_t>(kMaxVerifyTokens) * sizeof(int32_t)},
+      {"present_tokens", static_cast<size_t>(c.vocabulary_size) * sizeof(uint8_t)},
       {"hidden", batch * c.hidden_size * sizeof(float)},
       {"residual", batch * c.hidden_size * sizeof(float)},
       {"normalized", batch * c.hidden_size * sizeof(float)},
-      {"normalized_q8", batch * c.hidden_size * sizeof(float)},
+      {"normalized_q8", batch * c.hidden_size},
       {"normalized_q8_scales", batch * (c.hidden_size / 32) * sizeof(float)},
-      {"normalized_ffn", batch * c.hidden_size * sizeof(float)},
-      {"normalized_ffn_scales", batch * (c.hidden_size / 16) * sizeof(float)},
+      {"normalized_ffn", c.has_fp8_weights ? 16U : batch * c.hidden_size},
+      {"normalized_ffn_scales",
+       c.has_fp8_weights ? sizeof(float) : batch * (c.hidden_size / 16) * sizeof(float)},
       {"projected", batch * c.hidden_size * sizeof(float)},
       {"qg", batch * query * 2U * sizeof(float)},
       {"query", batch * query * sizeof(float)},
@@ -56,12 +62,14 @@ bool Qwen35Executor::AllocateStorage() {
       {"key_normed", batch * kv * sizeof(float)},
       {"value", batch * kv * sizeof(float)},
       {"attention", batch * query * sizeof(float)},
-      {"attention_quantized", batch * query * sizeof(float)},
-      {"attention_scales", batch * (query / 32U) * sizeof(float)},
+      {"attention_quantized", c.has_fp8_weights ? 16U : batch * query},
+      {"attention_scales",
+       c.has_fp8_weights ? sizeof(float) : batch * (query / 32U) * sizeof(float)},
       {"gate", batch * c.feed_forward_size * sizeof(float)},
       {"up", batch * c.feed_forward_size * sizeof(float)},
-      {"ffn_quantized", batch * c.feed_forward_size * sizeof(float)},
-      {"ffn_scales", batch * (c.feed_forward_size / 16) * sizeof(float)},
+      {"ffn_quantized", c.has_fp8_weights ? 16U : batch * c.feed_forward_size},
+      {"ffn_scales",
+       c.has_fp8_weights ? sizeof(float) : batch * (c.feed_forward_size / 16) * sizeof(float)},
       {"qkv", batch * channels * sizeof(float)},
       {"convolved", batch * channels * sizeof(float)},
       {"z", batch * recurrent * sizeof(float)},
@@ -69,14 +77,14 @@ bool Qwen35Executor::AllocateStorage() {
       {"beta", batch * c.recurrent_value_heads * sizeof(float)},
       {"delta", batch * recurrent * sizeof(float)},
       {"delta_normed", batch * recurrent * sizeof(float)},
-      {"delta_quantized", batch * recurrent * sizeof(float)},
-      {"delta_scales", batch * (recurrent / 32U) * sizeof(float)},
-      {"output_quantized", static_cast<size_t>(kMaxVerifyTokens) * c.hidden_size * sizeof(float)},
+      {"delta_quantized", c.has_fp8_weights ? 16U : batch * recurrent},
+      {"delta_scales",
+       c.has_fp8_weights ? sizeof(float) : batch * (recurrent / 32U) * sizeof(float)},
+      {"output_quantized", static_cast<size_t>(kMaxVerifyTokens) * c.hidden_size},
       {"output_scales",
        static_cast<size_t>(kMaxVerifyTokens) * (c.hidden_size / 32) * sizeof(float)},
       {"logits", static_cast<size_t>(kMaxVerifyTokens) * c.vocabulary_size * sizeof(float)},
-      {"decode_partials",
-       ((capacity + 127U) / 128U) * c.query_head_count * (c.head_size + 2U) * sizeof(float)},
+      {"decode_partials", sizeof(float)},
       {"vision_source", patches * v.patch_value_count()},
       {"vision_patches", patches * v.patch_value_count() * sizeof(float)},
       {"vision_patch_embedding", vision_hidden * sizeof(float)},
@@ -96,8 +104,12 @@ bool Qwen35Executor::AllocateStorage() {
   for (const auto &[name, bytes] : workspaces) {
     const bool is_fixed_width =
         name == "tokens" || name == "positions" || name == "cache_position" || name == "sample" ||
-        name == "vision_source" || name == "vision_key" || name == "vision_value" ||
-        name.ends_with("_scales") || name == "decode_partials";
+        name == "sampling_params" || name == "sampling_seed" || name == "sampling_step" ||
+        name == "sampling_draft_tokens" || name == "present_tokens" || name == "normalized_q8" ||
+        name == "normalized_ffn" || name == "attention_quantized" || name == "ffn_quantized" ||
+        name == "delta_quantized" || name == "output_quantized" || name == "vision_source" ||
+        name == "vision_key" || name == "vision_value" || name.ends_with("_scales") ||
+        name == "decode_partials";
     OMNI_RETURN_VAL_IF(
         !Allocate(name, is_fixed_width ? bytes : bytes / sizeof(float) * scalar_bytes), false);
   }
@@ -106,25 +118,40 @@ bool Qwen35Executor::AllocateStorage() {
     const size_t tap_bytes = batch * tap_count * c.hidden_size * sizeof(uint16_t);
     OMNI_RETURN_VAL_IF(!Allocate("tapped_hidden", tap_bytes), false);
   }
+  const auto align_up = [](const size_t bytes) -> size_t { return (bytes + 255U) & ~size_t{255U}; };
+  const size_t conv_bytes = channels * (c.convolution_size - 1) * sizeof(float);
+  const size_t recurrent_bytes = recurrent * c.recurrent_head_size * sizeof(float);
+  size_t arena_bytes = 0U;
+  for (int32_t layer = 0; layer < c.layer_count; ++layer) {
+    if (c.IsRecurrent(layer)) {
+      arena_bytes += align_up(conv_bytes) + align_up(recurrent_bytes);
+    }
+  }
+  if (arena_bytes > 0U) {
+    OMNI_RETURN_VAL_IF(
+        !memory::AllocateDeviceBuffer(context_.backend, arena_bytes, &context_.gpu_memory_bytes,
+                                      &state_.recurrent_state_arena) ||
+            !memory::AllocateDeviceBuffer(context_.backend, arena_bytes, &context_.gpu_memory_bytes,
+                                          &state_.backup_recurrent_state_arena),
+        SetError("failed to allocate contiguous recurrent state arena"));
+  }
+  size_t arena_offset = 0U;
+  const auto slice_arena = [&](const size_t bytes, memory::BufferPtr *const dst) -> bool {
+    *dst = memory::Buffer::CreateDeviceBufferView(state_.recurrent_state_arena, arena_offset,
+                                                  bytes);
+    arena_offset += align_up(bytes);
+    return *dst != nullptr;
+  };
   state_.layers.resize(c.layer_count);
   for (int32_t layer = 0; layer < c.layer_count; ++layer) {
     auto &state = state_.layers[layer];
     if (c.IsRecurrent(layer)) {
-      const size_t conv_bytes = channels * (c.convolution_size - 1) * sizeof(float);
-      const size_t recurrent_bytes = recurrent * c.recurrent_head_size * sizeof(float);
       const size_t verify_qkv_bytes = static_cast<size_t>(kMaxVerifyTokens) * channels * scalar_bytes;
       const size_t verify_gate_bytes =
           static_cast<size_t>(kMaxVerifyTokens) * c.recurrent_value_heads * scalar_bytes;
       OMNI_RETURN_VAL_IF(
-          !memory::AllocateDeviceBuffer(context_.backend, conv_bytes, &context_.gpu_memory_bytes,
-                                        &state.convolution) ||
-              !memory::AllocateDeviceBuffer(context_.backend, recurrent_bytes,
-                                            &context_.gpu_memory_bytes, &state.recurrent) ||
-              !memory::AllocateDeviceBuffer(context_.backend, conv_bytes,
-                                            &context_.gpu_memory_bytes,
-                                            &state.backup_convolution) ||
-              !memory::AllocateDeviceBuffer(context_.backend, recurrent_bytes,
-                                            &context_.gpu_memory_bytes, &state.backup_recurrent) ||
+          !slice_arena(conv_bytes, &state.convolution) ||
+              !slice_arena(recurrent_bytes, &state.recurrent) ||
               !memory::AllocateDeviceBuffer(context_.backend, verify_qkv_bytes,
                                             &context_.gpu_memory_bytes, &state.verify_qkv) ||
               !memory::AllocateDeviceBuffer(context_.backend, verify_gate_bytes,
@@ -145,11 +172,9 @@ bool Qwen35Executor::AllocateStorage() {
 }
 
 bool Qwen35Executor::ResetState() {
-  for (auto &state : state_.layers) {
-    if (state.recurrent != nullptr) {
-      OMNI_RETURN_VAL_IF(!state.recurrent->Fill(0U) || !state.convolution->Fill(0U),
-                         SetError("failed to reset recurrent state"));
-    }
+  if (state_.recurrent_state_arena != nullptr) {
+    OMNI_RETURN_VAL_IF(!state_.recurrent_state_arena->Fill(0U),
+                       SetError("failed to reset recurrent state arena"));
   }
   state_.used_token_count = 0;
   state_.next_rope_position = 0;

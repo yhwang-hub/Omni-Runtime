@@ -110,8 +110,8 @@ inline bool ValidateQuantized(const backend::QuantizedLinear &args, const size_t
                                          (args.inner / args.activation_block_size),
                                      sizeof(float));
   return (!has_packed_input ||
-          (bytes == sizeof(float) && args.weight_type == 40 && args.activation_block_size == 16 &&
-           args.activation_scales.IsValid())) &&
+          ((bytes == sizeof(float) || bytes == sizeof(uint16_t)) && args.weight_type == 40 &&
+           args.activation_block_size == 16 && args.activation_scales.IsValid())) &&
          (!args.is_packed_q8 ||
           (!has_packed_input && (args.weight_type == 8 || args.weight_type == 40) &&
            args.activation_block_size == 32 && args.activation_scales.IsValid())) &&
@@ -135,8 +135,9 @@ inline bool ValidateQuantized(const backend::QuantizedEmbedding &args, const siz
 
 inline bool ValidateQuantized(const backend::QuantizeActivation &args, const size_t bytes) {
   const int32_t block = args.weight_type == 8 || args.is_decode ? 32 : 16;
-  return (!args.is_packed_nvfp4 || (bytes == sizeof(float) && args.weight_type == 40 &&
-                                    !args.is_decode && args.columns % 64 == 0)) &&
+  return (!args.is_packed_nvfp4 || ((bytes == sizeof(float) || bytes == sizeof(uint16_t)) &&
+                                    args.weight_type == 40 && !args.is_decode &&
+                                    args.columns % 64 == 0)) &&
          (!args.is_packed_q8 ||
           (!args.is_packed_nvfp4 && (args.weight_type == 8 || args.is_decode))) &&
          args.rows > 0 && args.columns > 0 && args.columns % 32 == 0 &&
