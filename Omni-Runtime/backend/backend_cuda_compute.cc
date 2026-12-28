@@ -132,6 +132,9 @@ struct CudaBackend::MatmulWorkspace final {
 
 bool CudaBackend::Compute(const ScalarType type, const ComputeOperation &operation) {
   OMNI_RETURN_VAL_IF_LOG(!is_jit_initialized_, false, ERROR, "Compute backend is not initialized");
+  if (!std::holds_alternative<Fp8GemmLinear>(operation)) {
+    InvalidateFp8QuantCache();
+  }
   const bool is_successful = DispatchScalarType(type, [&]<typename T>() {
     return std::visit(
         [this, type, &operation](const auto &args) {
@@ -180,7 +183,7 @@ bool CudaBackend::Compute(const ScalarType type, const ComputeOperation &operati
           } else if constexpr (std::is_same_v<std::decay_t<decltype(args)>, GatedDeltaNet>) {
             OMNI_RETURN_VAL_IF_LOG(args.is_chunked && type != ScalarType::kBFloat16, false, ERROR,
                                    "Chunked delta net requires BF16 storage");
-            if (args.is_chunked && args.token_count > 8) {
+            if (args.is_chunked && args.token_count > 32) {
               return ChunkDeltaNet(args);
             }
             return kernels::runtime::CudaOperator<T, GatedDeltaNet>::Launch(args);
@@ -356,6 +359,22 @@ public:
                 *gate, *up, *swiglu);
           });
         }
+        const auto *const gemm_gate = std::get_if<Fp8GemmLinear>(&operations[index]);
+        const auto *const gemm_up = std::get_if<Fp8GemmLinear>(&operations[index + 1U]);
+        if (gemm_gate != nullptr && gemm_up != nullptr && gemm_gate->rows <= 8 &&
+            gemm_gate->rows == gemm_up->rows && gemm_gate->inner == gemm_up->inner &&
+            gemm_gate->columns == gemm_up->columns && gemm_gate->inner % 128 == 0 &&
+            is_same_view(gemm_gate->input, gemm_up->input) &&
+            is_same_view(gemm_gate->output, swiglu->gate) &&
+            is_same_view(gemm_up->output, swiglu->up) &&
+            swiglu->element_count == static_cast<uint64_t>(gemm_gate->rows) * gemm_gate->columns &&
+            reinterpret_cast<uintptr_t>(CudaAddress<const void>(gemm_gate->input)) % 16U == 0U) {
+          *consumed = 3U;
+          return DispatchScalarType(type, [&]<typename T>() {
+            return kernels::runtime::CudaOperator<T, Fp8GemmLinear>::LaunchFusedGateUpSwiGlu(
+                *gemm_gate, *gemm_up, *swiglu);
+          });
+        }
         const auto *const ch_gate = std::get_if<Fp8ChannelLinear>(&operations[index]);
         const auto *const ch_up = std::get_if<Fp8ChannelLinear>(&operations[index + 1U]);
         if (ch_gate != nullptr && ch_up != nullptr && ch_gate->rows <= 8 &&
@@ -413,17 +432,31 @@ public:
       }
     }
     const auto launch = [&] {
+      const Fp8GemmLinear *prev_fp8_gemm = nullptr;
       for (size_t index = 0U; index < operations.size(); ++index) {
         size_t fused_consumed = 0U;
         OMNI_RETURN_VAL_IF(!try_launch_fused_ffn(index, &fused_consumed), false);
         if (fused_consumed > 0U) {
+          prev_fp8_gemm = nullptr;
           index += fused_consumed - 1U;
           continue;
         }
         if (widths[index] == 1U || kernel::jit::JitRuntime::is_preparing()) {
+          if (const auto *const cur_fp8 = std::get_if<Fp8GemmLinear>(&operations[index])) {
+            const bool can_reuse_quant =
+                cur_fp8->rows > 8 && prev_fp8_gemm != nullptr &&
+                prev_fp8_gemm->rows == cur_fp8->rows && prev_fp8_gemm->inner == cur_fp8->inner &&
+                is_same_view(prev_fp8_gemm->input, cur_fp8->input) &&
+                !is_same_view(prev_fp8_gemm->output, cur_fp8->input);
+            OMNI_RETURN_VAL_IF(!backend->Fp8GemmMatmul(type, *cur_fp8, can_reuse_quant), false);
+            prev_fp8_gemm = cur_fp8->rows > 8 ? cur_fp8 : nullptr;
+            continue;
+          }
+          prev_fp8_gemm = nullptr;
           OMNI_RETURN_VAL_IF(!backend->Compute(type, operations[index]), false);
           continue;
         }
+        prev_fp8_gemm = nullptr;
         std::vector<cudaGraphNode_t> before;
         std::vector<cudaGraphNode_t> completed;
         std::vector<cudaGraphNode_t> branch_end;
@@ -887,12 +920,13 @@ bool CudaBackend::Fp8Matmul(const ScalarType type, const Fp8Linear &operation) {
   });
 }
 
-bool CudaBackend::Fp8GemmMatmul(const ScalarType type, const Fp8GemmLinear &operation) {
+bool CudaBackend::Fp8GemmMatmul(const ScalarType type, const Fp8GemmLinear &operation,
+                                const bool skip_quantize) {
   OMNI_RETURN_VAL_IF_LOG(!kernels::runtime::ValidateFp8Gemm(operation, ElementBytes(type)), false,
                          ERROR, "Invalid FP8 GEMM buffers or dimensions");
   const std::lock_guard<std::mutex> lock(compute_mutex_);
   const std::array<uint64_t, 3U> key = {
-      reinterpret_cast<uintptr_t>(operation.output.data), operation.output.offset_bytes,
+      reinterpret_cast<uintptr_t>(operation.input.data), operation.input.offset_bytes,
       (static_cast<uint64_t>(operation.rows) << 32U) | static_cast<uint32_t>(operation.inner)};
   auto iterator = fp8_workspaces_.find(key);
   if (iterator == fp8_workspaces_.end()) {
@@ -907,11 +941,25 @@ bool CudaBackend::Fp8GemmMatmul(const ScalarType type, const Fp8GemmLinear &oper
         false, ERROR, "Failed to allocate FP8 GEMM activation workspace");
     iterator = fp8_workspaces_.emplace(key, std::move(workspace)).first;
   }
+  const bool is_direct_call = kernel::jit::JitRuntime::stream() == nullptr;
+  const bool can_reuse_direct =
+      is_direct_call && operation.rows > 8 && has_last_fp8_quant_ && last_fp8_quant_key_ == key;
+  const bool effective_skip = skip_quantize || can_reuse_direct;
   const auto &buffers = iterator->second->buffers;
-  return DispatchScalarType(type, [&]<typename T>() {
+  const bool ok = DispatchScalarType(type, [&]<typename T>() {
     return kernels::runtime::CudaOperator<T, Fp8GemmLinear>::Launch(
-        operation, static_cast<uint8_t *>(buffers[0].data), static_cast<float *>(buffers[1].data));
+        operation, static_cast<uint8_t *>(buffers[0].data), static_cast<float *>(buffers[1].data),
+        effective_skip);
   });
+  const bool overlaps_input = operation.output.data == operation.input.data &&
+                              operation.output.offset_bytes == operation.input.offset_bytes;
+  if (ok && is_direct_call && operation.rows > 8 && !overlaps_input) {
+    has_last_fp8_quant_ = true;
+    last_fp8_quant_key_ = key;
+  } else {
+    has_last_fp8_quant_ = false;
+  }
+  return ok;
 }
 
 bool CudaBackend::ChunkDeltaNet(const GatedDeltaNet &operation) {

@@ -90,6 +90,109 @@ TEST(LogitsEvalTest, ReferenceLogitsFileRoundTrip) {
   std::filesystem::remove(tmp_path);
 }
 
+TEST(LogitsEvalTest, BatchedEvalChunkMatchesVerifyLoopExactly) {
+  constexpr int32_t kVocab = 8;
+  const std::vector<int32_t> tokens = {0, 1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6};
+  const auto synth_row = [&](const int32_t pos, float *const dst) {
+    for (int32_t v = 0; v < kVocab; ++v) {
+      dst[v] = static_cast<float>((pos * 3 + v * 5) % 11) * 0.25F;
+    }
+  };
+
+  std::vector<float> verify_storage(4U * kVocab, 0.0F);
+  std::vector<float> batch_storage(6U * kVocab, 0.0F);
+  auto verify_buf = memory::Buffer::CreateHostBufferView(verify_storage.data(),
+                                                         verify_storage.size() * sizeof(float));
+  auto batch_buf = memory::Buffer::CreateHostBufferView(batch_storage.data(),
+                                                        batch_storage.size() * sizeof(float));
+  ASSERT_NE(verify_buf, nullptr);
+  ASSERT_NE(batch_buf, nullptr);
+
+  int32_t verify_pos = 0;
+  LogitsEvalHooks verify_hooks;
+  verify_hooks.logits_buffer = verify_buf.get();
+  verify_hooks.scalar_type = backend::ScalarType::kFloat32;
+  verify_hooks.vocabulary_size = kVocab;
+  verify_hooks.max_verify_tokens = 4;
+  verify_hooks.prefill_prefix = [&](const std::vector<int32_t> &prefix, double *const ms) {
+    verify_pos = static_cast<int32_t>(prefix.size()) - 1;
+    std::vector<float> row(kVocab);
+    synth_row(verify_pos, row.data());
+    *ms = 1.0;
+    return verify_buf->CopyFromHost(row.data(), row.size() * sizeof(float));
+  };
+  verify_hooks.verify_chunk = [&](const std::vector<int32_t> &chunk, double *const ms) {
+    const int32_t n = static_cast<int32_t>(chunk.size());
+    std::vector<float> rows(static_cast<size_t>(n) * kVocab);
+    for (int32_t r = 0; r < n; ++r) {
+      synth_row(verify_pos + 1 + r, rows.data() + static_cast<size_t>(r) * kVocab);
+    }
+    *ms = 1.0;
+    return verify_buf->CopyFromHost(rows.data(), rows.size() * sizeof(float));
+  };
+  verify_hooks.commit_chunk = [&](const int32_t n, const int32_t) {
+    verify_pos += n;
+    return true;
+  };
+  verify_hooks.decode_single = [&](const int32_t, double *const ms) {
+    ++verify_pos;
+    std::vector<float> row(kVocab);
+    synth_row(verify_pos, row.data());
+    *ms = 1.0;
+    return verify_buf->CopyFromHost(row.data(), row.size() * sizeof(float));
+  };
+
+  LogitsEvalHooks batch_hooks;
+  batch_hooks.scalar_type = backend::ScalarType::kFloat32;
+  batch_hooks.vocabulary_size = kVocab;
+  batch_hooks.max_eval_chunk_tokens = 6;
+  int32_t prefix_len_seen = 0;
+  batch_hooks.prefill_prefix = [&](const std::vector<int32_t> &prefix, double *const ms) {
+    prefix_len_seen = static_cast<int32_t>(prefix.size());
+    *ms = 1.0;
+    return true;
+  };
+  batch_hooks.eval_logits_chunk = [&](const std::vector<int32_t> &chunk, const int32_t start_pos,
+                                      const memory::Buffer **out_buf, double *const ms) {
+    const int32_t n = static_cast<int32_t>(chunk.size());
+    std::vector<float> rows(static_cast<size_t>(n) * kVocab);
+    for (int32_t r = 0; r < n; ++r) {
+      synth_row(start_pos + r, rows.data() + static_cast<size_t>(r) * kVocab);
+    }
+    *ms = 1.0;
+    *out_buf = batch_buf.get();
+    return batch_buf->CopyFromHost(rows.data(), rows.size() * sizeof(float));
+  };
+
+  for (const int32_t start_idx : {0, 3}) {
+    LogitsEvalRequest req;
+    req.eval_start_index = start_idx;
+    std::vector<int32_t> verify_cb_positions;
+    std::vector<int32_t> batch_cb_positions;
+    req.logits_callback = [&](const int32_t pos, const int32_t, const float *, const int32_t) {
+      verify_cb_positions.push_back(pos);
+      return true;
+    };
+    LogitsEvalResult verify_res;
+    std::string err;
+    ASSERT_TRUE(RunLogitsEvaluationLoop(req, tokens, verify_hooks, &verify_res, &err)) << err;
+
+    req.logits_callback = [&](const int32_t pos, const int32_t, const float *, const int32_t) {
+      batch_cb_positions.push_back(pos);
+      return true;
+    };
+    prefix_len_seen = 0;
+    LogitsEvalResult batch_res;
+    ASSERT_TRUE(RunLogitsEvaluationLoop(req, tokens, batch_hooks, &batch_res, &err)) << err;
+
+    EXPECT_EQ(prefix_len_seen, start_idx);
+    EXPECT_EQ(batch_res.evaluated_token_count, verify_res.evaluated_token_count);
+    EXPECT_EQ(batch_res.top1_hit_count, verify_res.top1_hit_count);
+    EXPECT_NEAR(batch_res.total_nll, verify_res.total_nll, 1e-12);
+    EXPECT_EQ(batch_cb_positions, verify_cb_positions);
+  }
+}
+
 } // namespace
 } // namespace inference
 } // namespace omni_runtime

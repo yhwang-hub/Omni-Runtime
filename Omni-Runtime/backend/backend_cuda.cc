@@ -64,6 +64,7 @@ bool CudaBackend::Free(Allocation *const allocation) {
 
 bool CudaBackend::Fill(const Allocation &allocation, const uint8_t value, const void *stream) {
   OMNI_RETURN_VAL_IF(allocation.data == nullptr, false);
+  InvalidateFp8QuantCache();
   return Submit(stream, [&](cudaStream_t native_stream) {
     return cudaMemsetAsync(AllocationAddress(allocation), value, allocation.size_bytes,
                            native_stream);
@@ -75,6 +76,7 @@ bool CudaBackend::CopyHostToDevice(const void *const source, const std::size_t s
   OMNI_RETURN_VAL_IF(source == nullptr || destination.data == nullptr ||
                          size_bytes > destination.size_bytes,
                      false);
+  InvalidateFp8QuantCache();
   return Submit(stream, [&](cudaStream_t native_stream) {
     return cudaMemcpyAsync(AllocationAddress(destination), source, size_bytes,
                            cudaMemcpyHostToDevice, native_stream);
@@ -96,6 +98,7 @@ bool CudaBackend::CopyDeviceToDevice(const Allocation &source, const Allocation 
   OMNI_RETURN_VAL_IF(source.data == nullptr || destination.data == nullptr ||
                          size_bytes > source.size_bytes || size_bytes > destination.size_bytes,
                      false);
+  InvalidateFp8QuantCache();
   return Submit(stream, [&](cudaStream_t native_stream) {
     return cudaMemcpyAsync(AllocationAddress(destination), AllocationAddress(source), size_bytes,
                            cudaMemcpyDeviceToDevice, native_stream);

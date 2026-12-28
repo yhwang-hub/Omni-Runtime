@@ -1,12 +1,258 @@
-# Qwen3.8-27B-FP8
+# Qwen3.8-27B-FP8 模型适配与全链路推理性能优化技术复盘
 
-> **Decode Optimization Update**: The FP8 decode path now uses `FastFp8GemvImpl`
-> (hardware `cvt.rn.f16x2.e4m3x2`, streaming 16-byte loads, direct BF16 input
-> without per-projection `fp8_quantize`, multi-row weight reuse for `M=1..8`,
-> and `CanFork` parallel capture), register-resident `DeltaNetImpl`, and
-> lossless speculative decoding with zero-weight GDN state rollback. See
-> [decode_optimization_and_speculative_decoding.md](decode_optimization_and_speculative_decoding.md)
-> for full design details, principles, and GB10 benchmark results.
+> **适用模型**：`qwen3.8-27b-fp8`（64 层混合架构：48 层 Gated DeltaNet + 16 层稠密 GQA，`hidden=5120`，`FFN=17408`，FP8 E4M3FN `128×128` 块缩放权重 + 27 层 BF16 ViT + `Qwen3.8-27B-DSpine` 草稿模型）  
+> **硬件验证平台**：NVIDIA DGX Spark（GB10，Blackwell `sm_121`，128 GiB LPDDR5X 统一内存，理论峰值带宽 `273 GB/s`，有效带宽 `~235 GB/s`）  
+> **本文结构**：前半部分完整复盘 2026-12 针对真实对话（“鹈鹕测试”）与长上下文全链路的性能剖析、**6 大核心问题（P1–P6）**、解决方案对比、底层原理与实测收益；后半部分完整保留早期 2026-11 的权重转换、数值契约与历史 Roofline 记录供追溯对照。
+
+---
+
+## 目录（2026-12 全链路性能优化复盘）
+
+1. [优化背景、物理带宽底线与问题总览](#一优化背景物理带宽底线与问题总览)
+2. [逐项问题深度复盘（现象 / 根因 / 方案对比与关键点 / 最终方案、原理与收益）](#二逐项问题深度复盘)
+   - [P1：16 层 GQA `Attention` 绕过高速 Split-K 核，长上下文 Verify 严重衰减](#p116-层-gqa-attention-绕过高速-split-k-核长上下文-verify-严重衰减)
+   - [P2：`output.weight`（`lm_head`）仍按 BF16（`2.54 GB`）读取，单步投机循环浪费 `2.38 GB` 流量](#p2outputweightlm_head仍按-bf16254-gb读取单步投机循环浪费-238-gb-流量)
+   - [P3：64 层 `Fp8GemmLinear` 漏接 FFN `Gate + Up + SwiGLU` 单核融合，且 BF16 解包未向量化](#p364-层-fp8gemmlinear-漏接-ffn-gate--up--swiglu-单核融合且-bf16-解包未向量化)
+   - [P4：Prefill 存在 144 次冗余 FP8 激活量化与 `Fp8TensorGemmImpl` Tile 算术强度受限](#p4prefill-存在-144-次冗余-fp8-激活量化与-fp8tensorgemmimpl-tile-算术强度受限)
+   - [P5：短 Prompt（`9..48 tok`）误入 6-Kernel `ChunkDeltaNet` 补齐 64，且非满 512 块反复捕获 64 层 CUDA Graph](#p5短-prompt948-tok误入-6-kernel-chunkdeltanet-补齐-64且非满-512-块反复捕获-64-层-cuda-graph)
+   - [P6：优化后首条短 Prompt 出现“表面 Prefill 下降”（`498.7 ms / 74.2 tok/s`）的冷启动 JIT 暴露与直接路径漏去重](#p6优化后首条短-prompt-出现表面-prefill-下降4987-ms--742-toks的冷启动-jit-暴露与直接路径漏去重)
+3. [优化前后实测数据全维度对比汇总](#三优化前后实测数据全维度对比汇总)
+4. [回归验证与复现命令](#四回归验证与复现命令)
+5. [历史归档：初始 FP8 集成、数值契约与 2026-11 早期记录](#historical-fp8-archive)
+
+---
+
+## 一、优化背景、物理带宽底线与问题总览
+
+在完成 `qwen3.8-27b-nvfp4` 优化（见 [qwen3_8_nvfp4.md](./qwen3_8_nvfp4.md)）后，对同构的 `qwen3.8-27b-fp8` 在 Web Workbench 中运行长代码生成测试（“鹈鹕骑自行车 SVG 动画”，输入 `37 tok`，上下文累积至 `5,623 tok`），实测数据为：
+- **Prefill**：`37 tok` 耗时 `184.3 ms`（`200.71 tok/s`）；
+- **Decode**：`28.99 tok/s`（`τ = 4.96 tok/step`，接受率 `58.0%`）；
+- **单步实际耗时**：`4.96 / 28.99 ≈ 171.1 ms/step`。
+
+通过解析 `Qwen3.8-27B-FP8.gguf`（400 个 FP8 张量 + 851 个 F32 张量）核算单步（`M=1`）物理访存账本：
+- 64 层 `FP8_E4M3` 权重：`24.33 GB`；
+- `output.weight`（`5120 × 248320`）：优化前加载为 BF16 占 **`2.54 GB`**（单层占整网流量 `9.3%`）；
+- 48 层 GDN 状态读写 + 小 BF16 权重：`~0.35 GB`；
+- **合计单步流量 `27.22 GB`** → GB10（有效带宽 `~235 GB/s`）理论单步时间 `~115.8 ms`（无投机上限 `~8.6 tok/s`），叠加 DSpine 草稿约 `~16 ms`，**每步存在 `~35–40 ms` 的可消除工程损耗**；短 Prefill 也比权重搬运下限多出 **`~68 ms`**。
+
+逐层审计 [qwen3.8-27b-fp8.yaml](../Omni-Runtime/models/qwen3_5/graphs/qwen3.8-27b-fp8/qwen3.8-27b-fp8.yaml) 与对应 CUDA 算子链路后，共定位并解决了 **6 个问题（P1–P6）**：
+
+| 编号 | 遇到的问题 | 核心根因摘要 | 关键代码落点 |
+| :---: | :--- | :--- | :--- |
+| **P1** | 5.6K 上下文 Verify 每步额外多耗 `15–25 ms`，21K 长上下文会严重衰减 | YAML 传入 `decode_partials`，绕过了 `SplitKMultiQueryDecode256Impl` 条件，退化为单分组、无 Split-K、6× 重复读 KV 的 TF32×3 `BfloatAttentionImpl` | [qwen3.8-27b-fp8.yaml](../Omni-Runtime/models/qwen3_5/graphs/qwen3.8-27b-fp8/qwen3.8-27b-fp8.yaml)、[runtime.cc](../Omni-Runtime/models/qwen3_5/runtime.cc) |
+| **P2** | 词头单层占 `2.54 GB`，每步投机循环（目标 + DSpine）重复搬运两次 | `output.weight` 加载为 BF16 走 `Linear`，未在线压缩为 `Q8_0` | [model.cc](../Omni-Runtime/models/qwen3_5/model.cc)、[graph_binding.cc](../Omni-Runtime/models/qwen3_5/graph_binding.cc)、[executor.cc](../Omni-Runtime/models/qwen3_5/executor.cc)、[qwen3.8-27b-fp8.yaml](../Omni-Runtime/models/qwen3_5/graphs/qwen3.8-27b-fp8/qwen3.8-27b-fp8.yaml) |
+| **P3** | 64 层 FFN 每步 Verify 多出 128 次核发射和 ~36 MB 中间激活读写；`Fp8StreamGemvImpl` 逐元素解包 BF16 | `backend_cuda_compute.cc` 的 `try_launch_fused_ffn` 漏接 `Fp8GemmLinear`；`Fp8StreamGemvImpl` 未用 `__bfloat1622float2` 成对解包 | [fp8_gemm_kernel.cuh](../Omni-Runtime/kernels/ops/linear/fp8_gemm_kernel/fp8_gemm_kernel.cuh)、[fp8_gemm_cuda_runtime.h](../Omni-Runtime/kernels/ops/linear/fp8_gemm_kernel/fp8_gemm_cuda_runtime.h)、[backend_cuda_compute.cc](../Omni-Runtime/backend/backend_cuda_compute.cc) |
+| **P4** | 长 Prefill 徘徊在 `~720 tok/s`，远未发挥 Blackwell 原生 FP8 Tensor Core 潜力 | 同层共享输入的 `Fp8GemmLinear` 重复跑 **144 次** `QuantizeActivationFp8Impl`；`Fp8TensorGemmImpl` 最大仅 `64×64` Tile（权重复用不足） | [fp8_gemm_kernel.cuh](../Omni-Runtime/kernels/ops/linear/fp8_gemm_kernel/fp8_gemm_kernel.cuh)、[fp8_gemm_cuda_runtime.h](../Omni-Runtime/kernels/ops/linear/fp8_gemm_kernel/fp8_gemm_cuda_runtime.h)、[backend_cuda.h](../Omni-Runtime/backend/backend_cuda.h)、[backend_cuda_compute.cc](../Omni-Runtime/backend/backend_cuda_compute.cc) |
+| **P5** | 37-tok 短 Prompt 耗时 `184.3 ms`（外加未计时的 64 层动态 Graph 捕获） | `token_count > 8` 即落入 6-Kernel `ChunkDeltaNet` 并补齐至 64；`< 512` 非满块每次动态创建并销毁 64 层 CUDA Graph | [backend_cuda_compute.cc](../Omni-Runtime/backend/backend_cuda_compute.cc)、[delta_net_cuda_runtime.h](../Omni-Runtime/kernels/ops/ssm/delta_net_kernel/delta_net_cuda_runtime.h)、[executor.cc](../Omni-Runtime/models/qwen3_5/executor.cc) |
+| **P6** | 首轮改动后服务重启第 1 条短 Prompt 实测 `TTFT = 498.7 ms (74.2 tok/s)`，表面反而下降 | 跳过一次性 Graph 捕获后，原本藏在 `timer->Start()` 之前的 `~315 ms` 首次 NVRTC JIT 编译挪进了计时区；且直接执行路径未享受同输入量化去重 | [executor.h](../Omni-Runtime/models/qwen3_5/executor.h)、[executor.cc](../Omni-Runtime/models/qwen3_5/executor.cc)、[backend_cuda.h](../Omni-Runtime/backend/backend_cuda.h)、[backend_cuda.cc](../Omni-Runtime/backend/backend_cuda.cc)、[backend_cuda_compute.cc](../Omni-Runtime/backend/backend_cuda_compute.cc) |
+
+---
+
+## 二、逐项问题深度复盘
+
+### P1：16 层 GQA `Attention` 绕过高速 Split-K 核，长上下文 Verify 严重衰减
+
+#### 1. 遇到了什么问题
+在 `5,623 tok` 上下文的“鹈鹕测试”中，`qwen3.8-27b-fp8` 的 Verify 步时高达 `~155 ms`（远超 `27.2 GB / 235 GB/s ≈ 116 ms` 的权重读取底线），且在更长上下文（`10K–21K`）下存在明显的 Decode 衰减风险。
+
+#### 2. 出现的原因是什么
+- [qwen3.8-27b-fp8.yaml](../Omni-Runtime/models/qwen3_5/graphs/qwen3.8-27b-fp8/qwen3.8-27b-fp8.yaml) 的 `Attention` 节点依然传递了历史遗留字段 `decode_partials: decode_partials`（并在 `100K` 档位额外占用了 `~190 MB` 显存）；
+- 为避免破坏既有 `BfloatDecodeReplaysResidentLengthsAcrossKeyTiles` 精确单测，[gqa_attention_cuda_runtime.h](../Omni-Runtime/kernels/ops/attention/gqa_attention_kernel/gqa_attention_cuda_runtime.h) 将高速 `SplitKMultiQueryDecode256Impl` 的 BF16 触发条件限定为 `!args.decode_partials.IsValid()`；
+- 结果 `qwen3.8-27b-fp8` 在 `M = 2..8` 投机 Verify 阶段**完全绕过了高速核**，落入了 [BfloatAttentionImpl<BF16, 256, 32, 1, 1, 0, 0>](../Omni-Runtime/kernels/ops/attention/gqa_attention_kernel/bfloat_attention.cuh)——每层仅启动 `{1, 24, 1} = 24` 个 Block、**无跨 Block Split-K**、6 个同组 Q Head 重复读取 6 遍 KV，且每步用 **3 次 TF32 MMA 仿真 FP32**，比常规在线 Softmax 慢 ~3×；同时 `M = 1` 与 `M = 2..8` 走了不同的核（两阶段 `score_workspace` vs 融合单阶段）。
+
+#### 3. 可行解决方案与关键点
+- **方案 A**：在 `gqa_attention_cuda_runtime.h` 中强行去掉 `!args.decode_partials.IsValid()` 检查。
+  - *缺点*：会破坏校验旧两阶段有序归约的 `BfloatDecodeReplaysResidentLengthsAcrossKeyTiles` 单测契约。
+- **方案 B（采用）**：**清理 [qwen3.8-27b-fp8.yaml](../Omni-Runtime/models/qwen3_5/graphs/qwen3.8-27b-fp8/qwen3.8-27b-fp8.yaml) 中无用的 `decode_partials` 绑定，并收紧 [runtime.cc](../Omni-Runtime/models/qwen3_5/runtime.cc) 的 `decode_partials` 为 4B 占位**。
+- **关键点**：`SplitKMultiQueryDecode256Impl` 内部已通过 `KernelWorkspaceArena` 按固定上限自主管理 Split-K 临时分区缓冲，无需模型层按 `max_context_tokens` 预分配巨大的 `decode_partials`；同时让 `M = 1` 与 `M = 2..8` 统一走同一内核，保证投机一致性。
+
+#### 4. 如何解决、底层原理与收益
+- **具体实现**：删除 [qwen3.8-27b-fp8.yaml](../Omni-Runtime/models/qwen3_5/graphs/qwen3.8-27b-fp8/qwen3.8-27b-fp8.yaml) `Attention` 节点的 `decode_partials: decode_partials`，并将 [runtime.cc](../Omni-Runtime/models/qwen3_5/runtime.cc) 中 `decode_partials` 统一精简为 `sizeof(float)`。
+- **原理与收益**：
+  - `M = 1..8` 全部走 `SplitKMultiQueryDecode256Impl<__nv_bfloat16, 0>`（24 路 Split-K + 6:1 GQA 共享 KV + 至多 4 Query 寄存器复用，KV 读取量降 6×、并行 Block 数增至 `kv_heads × 24 = 96`）；
+  - 省下 100K 档位 `~190 MB` 显存；21K 长上下文 Decode 稳定维持 **`22.9 tok/s`**（与 2.5K 的 `23.9 tok/s` 基本持平，彻底消除长上下文衰减）。
+
+---
+
+### P2：`output.weight`（`lm_head`）仍按 BF16（`2.54 GB`）读取，单步投机循环浪费 `2.38 GB` 流量
+
+#### 1. 遇到了什么问题
+`qwen3.8-27b-fp8` 的词头权重 `output.weight`（`5120 × 248320`）以 BF16 驻留显存，单张量即高达 **`2.54 GB`**，在每次目标 Verify 与 DSpine Draft 中都被完整读取一遍，是仅次于 64 层 FP8 权重的第二大显存带宽开销。
+
+#### 2. 出现的原因是什么
+- 原始 FP8 GGUF 中 `output.weight` 以 `F32` 存储（未做 FP8 量化以保护词表精度），[Qwen35Model::UploadWeights](../Omni-Runtime/models/qwen3_5/model.cc) 此前仅将其转为 BF16 上传；
+- [qwen3.8-27b-fp8.yaml](../Omni-Runtime/models/qwen3_5/graphs/qwen3.8-27b-fp8/qwen3.8-27b-fp8.yaml) `sampling` 段与 [DSpineDrafter::PrepareDraftPlan](../Omni-Runtime/models/qwen3_5/dspine_drafter.cc) 均共用这同一个 `output.weight` 缓冲——因此每次投机周期（1 次 DSpine Draft + 1 次 Target Verify）合计要搬运 **`2 × 2.54 GB = 5.08 GB`** 词头权重！
+
+#### 3. 可行解决方案与关键点
+- **方案 A**：重新修改离线转换脚本把磁盘 GGUF 的 `output.weight` 量化为 `Q8_0`。
+  - *缺点*：破坏现有磁盘 GGUF 兼容性，要求用户重新导出 34 GB 模型文件。
+- **方案 B（采用）**：**加载期多线程在线将 `output.weight` 直接从 F32/BF16 打包为 Row-wise SoA `Q8_0`**（不修改磁盘 GGUF，与 `qwen4` 在线打包思想一致，且直接生成 SoA 布局）。
+- **关键点**：
+  1. **直接复用 `SoaQ8GemvImpl` 与 `DSpineBuildTg`**：`DSpineModel::Load`（[dspine_drafter.cc](../Omni-Runtime/models/qwen3_5/dspine_drafter.cc)）与 `DSpineDrafter::PrepareDraftPlan` 原生支持 `Q8_0 + is_soa_head = true`！因此只需把 `output.weight` 打包成 Row-wise SoA `Q8_0` 并置 `is_output_weight_soa_ = true`，**目标模型与 DSpine 草稿模型同时享受到半流量红利**；
+  2. **同步打通 `EvalLogitsChunk` 128-token 批量 PPL 路径**：[executor.cc](../Omni-Runtime/models/qwen3_5/executor.cc) 中将判断条件从 `!c.has_fp8_weights` 改为 `head_weight.type == util::GGUFTensorType::Q8_0`，使 FP8 模型的 128-token 批量 PPL 打分同样无缝走 SoA `Q8_0` 矩阵乘；
+  3. **分配 `output_quantized` / `output_scales` 与 `normalized_q8`**：在 [runtime.cc](../Omni-Runtime/models/qwen3_5/runtime.cc) 中为 FP8 路径保留词头所需的 Q8 激活量化缓冲。
+
+#### 4. 如何解决、底层原理与收益
+- **具体实现**：
+  - 在 [model.cc](../Omni-Runtime/models/qwen3_5/model.cc) 实现 16 线程并行 `PackFloatOrBf16ToSoaQ8_0`（按行重排为 `[qs[5120] | half_scales[160]]`，每行 `5440 B` 严格 16B 对齐），加载 `output.weight` 时在线转换并设置 `is_output_weight_soa_ = true`；
+  - 在 [graph_binding.cc](../Omni-Runtime/models/qwen3_5/graph_binding.cc) 暴露 `is_output_soa` 绑定，将 [qwen3.8-27b-fp8.yaml](../Omni-Runtime/models/qwen3_5/graphs/qwen3.8-27b-fp8/qwen3.8-27b-fp8.yaml) 的 `sampling` 段升级为 `QuantizeActivation(Q8) + QuantizedLinear(is_soa_weight: is_output_soa)`。
+- **原理与收益**：
+  - `Q8_0`（32 元素共享 1 个 FP16 scale + 32 × int8）对词头输出几乎无损（16 窗 WikiText-2 PPL 保持 **`7.9641`**，Top-1 `55.42%`）；
+  - 词头显存从 `2.54 GB` 降至 **`1.35 GB`（省 `1.19 GB` VRAM）**，**每步投机循环（Target + DSpine）合计少搬 `2.38 GB` 统一内存数据（立省 `~10 ms/step`）**，无投机基线直接从 `8.51 → 8.95 tok/s`（达 GB10 实测带宽上限的 **~99%**）。
+
+---
+
+### P3：64 层 `Fp8GemmLinear` 漏接 FFN `Gate + Up + SwiGLU` 单核融合，且 BF16 解包未向量化
+
+#### 1. 遇到了什么问题
+`qwen3.8-27b-fp8` 在 Decode/Verify（`M = 1..8`）阶段，全部 64 层 FFN 都在串行或分叉执行 `Fp8GemmLinear(gate)` + `Fp8GemmLinear(up)` + `SwiGLU` 三个独立核，全网每步多出 128 次 Kernel 启动与中间缓冲显存往返。
+
+#### 2. 出现的原因是什么
+- 查看 [backend_cuda_compute.cc](../Omni-Runtime/backend/backend_cuda_compute.cc) 的图级 Peephole 融合 `try_launch_fused_ffn`：`Linear`、`Fp8Linear`、`Fp8ChannelLinear` 与 `QuantizedLinear(NVFP4)` 均已接入融合，**唯独 `Fp8GemmLinear` 在从 `Fp8Linear` 切换过来时漏掉了融合分支**；
+- 此外，[fp8_gemm_kernel.cuh](../Omni-Runtime/kernels/ops/linear/fp8_gemm_kernel/fp8_gemm_kernel.cuh) 中的 `Fp8StreamGemvImpl` 内层循环对 16 个 BF16 激活逐个调用 `ToFloat(xv0[i])`（16 条标量解包指令），未利用 `__bfloat1622float2` 成对指令。
+
+#### 3. 可行解决方案与关键点
+- **方案 A**：保持 `CanFork` 并行发射 `gate` 和 `up`，不写融合核。
+  - *缺点*：虽然 `gate` 和 `up` 可以并发，但依然多出 64 次独立 `SwiGLU` 启动、`normalized` 激活读取 2 遍，且 `M=8` 时额外写出并回读 `64 × 2 × 8 × 17408 × 2 B ≈ 35.6 MB` 中间 `gate`/`up` 显存流量。
+- **方案 B（采用）**：**新增 `Fp8StreamGateUpSwiGluImpl<T, kRows, kIsAligned>` 单核融合 + `__bfloat1622float2` 成对解包，并在 `try_launch_fused_ffn` 接入 `Fp8GemmLinear`**。
+- **关键点**：`kRows ∈ [1..8]` 模板展开时，`gate_sums[kRows]` 与 `up_sums[kRows]` 在同一 Warp 内各自占用 `8 + 8 = 16` 个寄存器，配合 16B 流式加载 `LoadGemvWeight<true>`（`ld.global.L1::no_allocate.L2::256B`），不会触发 Local Memory 溢出，且与 `SwiGLU` 的 `SiLU(gate) * up` 在寄存器末端一步完成写回。
+
+#### 4. 如何解决、底层原理与收益
+- **具体实现**：
+  - 在 [fp8_gemm_kernel.cuh](../Omni-Runtime/kernels/ops/linear/fp8_gemm_kernel/fp8_gemm_kernel.cuh) 中将 `Fp8StreamGemvImpl` 升级为 `__bfloat1622float2` 成对解包，并新增 `Fp8StreamGateUpSwiGluImpl<T, kRows, kIsAligned>`；
+  - 在 [fp8_gemm_cuda_runtime.h](../Omni-Runtime/kernels/ops/linear/fp8_gemm_kernel/fp8_gemm_cuda_runtime.h) 增加 `LaunchFusedGateUpSwiGlu`；
+  - 在 [backend_cuda_compute.cc](../Omni-Runtime/backend/backend_cuda_compute.cc) 的 `try_launch_fused_ffn` 中匹配连续的 `Fp8GemmLinear(gate) + Fp8GemmLinear(up) + SwiGLU`（`rows <= 8`）并消费为单核发射；
+  - 在 [fp8_gemm_kernel_runtime_test.cc](../Omni-Runtime/kernels/ops/linear/fp8_gemm_kernel/fp8_gemm_kernel_runtime_test.cc) 新增 `CapturedFusedGateUpSwiGluAndSharedQuantMatchDirect` 回归验证。
+- **收益**：每步消除 **128 次** Kernel 启动与 **~36 MB** 中间显存读写，配合 P1 与 P2，将“鹈鹕测试” Decode 从 `28.99 tok/s (τ=4.96)` 推升至 **`34.45 tok/s (τ=4.90)`（同 $\tau$ 提速 `+20.3%`）**，数学投机 A/B 达 **`46.13 tok/s`（`5.17×`，`exact=True`）**。
+
+---
+
+### P4：Prefill 存在 144 次冗余 FP8 激活量化与 `Fp8TensorGemmImpl` Tile 算术强度受限
+
+#### 1. 遇到了什么问题
+`qwen3.8-27b-fp8` 的长 Prefill 长期停留在 `~720 tok/s`（2,766-tok 图像描述耗时 `3.84 s`），显著低于 Blackwell 原生 FP8 Tensor Core（`mma.sync.aligned.m16n8k32.f32.e4m3.e4m3.f32`）的理论吞吐能力。
+
+#### 2. 出现的原因是什么
+1. **144 次冗余 FP8 激活量化**：[fp8_gemm_cuda_runtime.h](../Omni-Runtime/kernels/ops/linear/fp8_gemm_kernel/fp8_gemm_cuda_runtime.h) 对每个 `M > 8` 的 `Fp8GemmLinear` 均无条件先发射一次 `QuantizeActivationFp8Impl`，且 `fp8_workspaces_` 以 `output` 地址作 Key。实际上同层内 `attn_qkv + attn_gate`（48 层）、`attn_q + attn_k + attn_v`（16 层）、`ffn_gate + ffn_up`（64 层）**输入激活完全相同**，导致每个 512-token Chunk 白白多跑 **144 次**激活量化核并多分配多份量化缓冲；
+2. **GEMM Tile 偏小与初版 `128×128` 寄存器溢出踩坑**：原 `Fp8TensorGemmImpl` 仅有 `16×64`（`M ≤ 16`）与 `64×64`（`M > 16`）两档，4 个 Warp，在 `M = 512` 大块 Prefill 时每加载一次 64 列权重仅复用 64 行激活，L2/Shared Memory 算术强度偏低。
+
+#### 3. 可行解决方案与关键点
+- **量化去重方案**：将 `fp8_workspaces_` 的 Key 改为 `(input.data, input.offset_bytes, rows, inner)`，当紧邻的前一个 `Fp8GemmLinear` 拥有完全相同的 `(input, rows, inner)` 且未原地覆盖 `input` 时，直接传入 `skip_quantize = true` 零拷贝复用已量化好的 `activation` 与 `activation_scales`。
+- **大块 Tile 选型对比（实测避坑）**：
+  - 候选 1：`kBlockM = 128, kBlockN = 128`（256 线程 / 8 Warps，`kWarpTilesM=2, kWarpTilesN=8` → 每线程 `64 + 64 = 128` 个 FP32 累加寄存器 + `72 KB` 共享内存）：**实测 2766-tok Prefill 反而降至 `677 tok/s`**——因为每线程寄存器过高叠加 72 KB SMEM，SM 并发 CTA 数（Occupancy）跌至 1，无法隐藏访存延迟；
+  - 候选 2（**最终采用**）：**`kBlockM = 128, kBlockN = 64`**（256 线程 / 8 Warps，`kWarpTilesM=2, kWarpTilesN=4` → 每线程累加寄存器减半、SMEM 降至 `54 KB`，无寄存器溢出且对权重 B 的激活复用率相比 `64×64` 直接翻倍），同时补充 **`kBlockM = 32, kBlockN = 64`** 专门承接 `17 ≤ M ≤ 32` 的短 Prompt。
+- **关键点**：`Fp8TensorGemmImpl` 当共享内存需求超过 48 KB 时必须通过 `extern __shared__` 动态共享内存 + `shared_memory_bytes` 传入（让 CUDA 驱动自动配置 `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`），否则 NVRTC 静态共享内存超限会直接加载失败。
+
+#### 4. 如何解决、底层原理与收益
+- **具体实现**：
+  - 在 [fp8_gemm_kernel.cuh](../Omni-Runtime/kernels/ops/linear/fp8_gemm_kernel/fp8_gemm_kernel.cuh) 将 `Fp8TensorGemmImpl` 升级为支持 `kBlockM ∈ {16, 32, 64, 128}`、`kBlockN ∈ {64, 128}` 与自动动态共享内存；
+  - 在 [fp8_gemm_cuda_runtime.h](../Omni-Runtime/kernels/ops/linear/fp8_gemm_kernel/fp8_gemm_cuda_runtime.h) 路由 `rows <= 16 → 16×64`、`<= 32 → 32×64`、`>= 128 → 128×64`、其余 `64×64`，并支持 `skip_quantize`；
+  - 在 [backend_cuda_compute.cc](../Omni-Runtime/backend/backend_cuda_compute.cc) 将 `fp8_workspaces_` 改为按输入索引并在图捕获循环中自动跳过连续同输入量化。
+- **实测收益**：
+  - **2,766-tok 多模态 Prefill（单测）**：`719.93 tok/s (3.84 s)` → **`907.78 tok/s (3.05 s)`（+26.1%）**；
+  - **2,515-tok 纯文本 Prefill**：`~720 tok/s` → **`1,006.8 tok/s`（首次突破千 tok/s，+40%）**；
+  - **20,963-tok 超长 Prefill**：稳定维持 **`921.3 tok/s`（TTFT `22.75 s`）**，甚至快于同上下文的 `qwen3.8-27b-nvfp4`（`25.45 s`）。
+
+---
+
+### P5：短 Prompt（`9..48 tok`）误入 6-Kernel `ChunkDeltaNet` 补齐 64，且非满 512 块反复捕获 64 层 CUDA Graph
+
+#### 1. 遇到了什么问题
+日常对话的短 Prompt（如 26–45 tok）虽然内容很短，但体感首字延迟明显偏高：除了计时器内显示的 `~184 ms`，计时器外还隐藏着每次新建 64 层 CUDA Graph 的主机捕获开销。
+
+#### 2. 出现的原因是什么
+1. **`ChunkDeltaNet` 切换阈值过低**：[backend_cuda_compute.cc](../Omni-Runtime/backend/backend_cuda_compute.cc) 与 [delta_net_cuda_runtime.h](../Omni-Runtime/kernels/ops/ssm/delta_net_kernel/delta_net_cuda_runtime.h) 只要 `token_count > 8` 就进入 `ChunkDeltaNet`——对 26–32 tok 的输入强制补齐到 64 tok，且每层发射 6 个独立子核 + 多次中间显存往返（48 层合计 **288 次核发射**）；
+2. **非 512 满块一次性 Graph 捕获**：[Qwen35Executor::Prefill](../Omni-Runtime/models/qwen3_5/executor.cc) 对 `count < 512` 的短/尾块每次都执行完整 64 层 `CreateExecutionPlan`（Graph Capture + Instantiate），只运行 1 次便销毁，付出昂贵的驱动开销却零复用收益。
+
+#### 3. 可行解决方案与关键点
+- **方案 A**：为常见短长度（16/32/64/128/256）各缓存一张 Prefill CUDA Graph。
+  - *缺点*：长度不可预测（如 26、37、41 tok），若要 padding 会浪费计算，不 padding 则几乎永远不命中。
+- **方案 B（采用）**：**将 `ChunkDeltaNet` 阈值提高至 `token_count > 32`（`1..32` 走单核寄存器常驻 `DeltaNetImpl<BF16, 4, 1>`），并对 `< 512` 非满块 Prefill 直接执行跳过一次性 Graph 捕获**。
+- **关键点**：`DeltaNetImpl<BF16, 4, 1>` 在循环外仅读/写一次 48 层 GDN 状态，中间 9..32 步全部在寄存器内完成无 padding 递推；但调整该路径后必须注意与冷启动 JIT 编译的交互（见 P6）。
+
+#### 4. 如何解决、底层原理与收益
+- **具体实现**：
+  - 将 [backend_cuda_compute.cc](../Omni-Runtime/backend/backend_cuda_compute.cc) 和 [delta_net_cuda_runtime.h](../Omni-Runtime/kernels/ops/ssm/delta_net_kernel/delta_net_cuda_runtime.h) 的 `is_chunked` 分派条件从 `token_count > 8` 调整为 `token_count > 32`；
+  - 在 [Qwen35Executor::Prefill](../Omni-Runtime/models/qwen3_5/executor.cc) 中对 `count < 512` 改为直接遍历 `dynamic_nodes` 执行并在尾块 `CopyToHost` 读回 `sample`（满 512 块继续复用常驻 `prefill_plan_512_no_sample` / `prefill_plan_512`）。
+- **收益**：消除了所有短 Prompt 与尾块的一次性 64 层 CUDA Graph 捕获开销，32 tok 以下短输入省去 48 层 6-Kernel `ChunkDeltaNet` 补齐与往返。
+
+---
+
+### P6：优化后首条短 Prompt 出现“表面 Prefill 下降”（`498.7 ms / 74.2 tok/s`）的冷启动 JIT 暴露与直接路径漏去重
+
+#### 1. 遇到了什么问题
+部署 P1–P5 后，重启 Web 服务发送第一条“鹈鹕测试”（`37 tok`），Decode 显著涨至 **`34.45 tok/s`**，但界面显示的 Prefill 却从优化前的 `184.3 ms (200.7 tok/s)` 变成了 **`498.7 ms (74.20 tok/s)`**，表面看起来反而变慢了 `2.7×`。
+
+#### 2. 出现的原因是什么
+经过逐行追踪计时边界，定位出两层原因：
+1. **主因（`~315 ms`）——首次 NVRTC JIT 编译从“计时器外”挪进了“计时器内”**：
+   - 优化前，`CreateExecutionPlan(37 tok)` 放在 `timer->Start()` **之前**执行，其中的 `is_preparing` 预热阶段顺便完成了 `Fp8TensorGemmImpl` / `QuantizeActivationFp8Impl` / `ChunkDeltaNet` 等算子的首次 NVRTC JIT 编译（`~315 ms`），计时器只测了纯运行时间 `184.3 ms`（而用户实际等待超过 `560 ms`）；
+   - P5 跳过 `CreateExecutionPlan` 改为在 `timer->Start()` **之后**直接循环 `backend->Compute()`，导致服务启动后的**第 1 条请求**把这 `~315 ms` 的一次性 NVRTC JIT 编译完整算进了 `TTFT`（第 2 条请求复测立刻恢复到 `186.1 ms`）；
+2. **次因（`~8–12 ms`）——直接执行路径未享受 FP8 激活量化去重**：
+   - P4 的 `skip_quantize` 此前仅写在 `CudaExecutionPlan` 的捕获循环里，`< 512` 短 Prompt 走直接 `backend->Compute()` 时仍会重复跑 144 次 `QuantizeActivationFp8Impl`。
+
+#### 3. 可行解决方案与关键点
+- **方案 A**：把 `< 512` 退回动态 `CreateExecutionPlan`，掩盖掉冷启动计时。
+  - *缺点*：治标不治本，用户第一条和后续每条不同长度的短请求仍然要白等 Graph Capture，只是监控数字好看。
+- **方案 B（采用）**：**`Init()` 启动期主动预热 Prefill 核与常驻图 + 在 `CudaBackend` 层面为直接执行路径打通安全可失效的 FP8 量化复用缓存**。
+- **关键点**：
+  1. **零脏读保证（严格缓存失效规则）**：直接执行模式下，`CudaBackend` 缓存的 `last_fp8_quant_key_` 必须在遇到**任何非 `Fp8GemmLinear` 算子**、`Fill`、`CopyHostToDevice`、`CopyDeviceToDevice`，或当前算子 `output` 与 `input` 重叠时**立即失效**；
+  2. **预热后洁净复位**：`WarmupPrefillKernels()` 预捕获 `prefill_plan_512_no_sample` 并触发短 Prompt 三档 Tile（`16 / 32 / 48`）与 `DeltaNetImpl(16)` 的 NVRTC 编译后，必须调用 `ResetState()` 将全部状态归零，确保不污染首条用户请求。
+
+#### 4. 如何解决、底层原理与收益
+- **具体实现**：
+  - 在 [executor.h](../Omni-Runtime/models/qwen3_5/executor.h) 与 [executor.cc](../Omni-Runtime/models/qwen3_5/executor.cc) 新增 `Qwen35Executor::WarmupPrefillKernels()`，并在 `Init()` 末尾（CUDA 后端）执行；
+  - 在 [backend_cuda.h](../Omni-Runtime/backend/backend_cuda.h)、[backend_cuda.cc](../Omni-Runtime/backend/backend_cuda.cc) 与 [backend_cuda_compute.cc](../Omni-Runtime/backend/backend_cuda_compute.cc) 中维护 `has_last_fp8_quant_` / `last_fp8_quant_key_` 与 `InvalidateFp8QuantCache()`，使直接执行路径自动跳过连续同输入 `Fp8GemmLinear` 的 144 次冗余量化。
+- **实测收益**：
+  - **服务重启后第 1 条冷启动短 Prompt TTFT**：**`498.7 ms → 183.4 ms`（-315 ms，彻底消除首条请求抖动）**；
+  - **稳态短 Prompt**：`26 tok` 仅 **`173.9 ms`**，`41 tok` 仅 **`186.8 ms`（`219.54 tok/s`）**。
+
+---
+
+## 三、优化前后实测数据全维度对比汇总
+
+验证平台：**NVIDIA DGX Spark（GB10，SM121）**，`qwen3.8-27b-fp8`，`100K` 上下文档位：
+
+| 测试场景 / 核心指标 | 优化前基线 | 优化后实测 | 提升与结论 |
+| :--- | :---: | :---: | :--- |
+| **2,766-tok 多模态 Prefill（单测回归）** | `719.93 tok/s` (`3.84 s`) | **`907.78 tok/s` (`3.05 s`)** | **`+26.1%` (-0.79 s)** |
+| **性能阶梯 · 2,515 tok Prefill** | `~720 tok/s` | **`1,006.8 tok/s` (`2.50 s`)** | **突破 `1,000 tok/s` (`+40%`)** |
+| **性能阶梯 · 10,376 tok（TTFT / Prefill / Decode）** | — | **`10.72 s` / `967.5 t/s` / `25.5 t/s`** | 长上下文零衰减 |
+| **性能阶梯 · 20,963 tok（TTFT / Prefill / Decode）** | — | **`22.75 s` / `921.3 t/s` / `22.9 t/s`** | **21K Prefill 快于 NVFP4 (`25.45 s`)** |
+| **短 Prompt 冷启动首条请求 TTFT** | `498.7 ms`（P5 暴露后）/ `~560 ms` 真实等待 | **`183.4 ms`**（稳态 `26 tok: 173.9 ms`，`41 tok: 186.8 ms / 219.5 t/s`） | **首条请求 -315 ms+** |
+| **“鹈鹕测试”长代码生成 Decode** | `28.99 tok/s` (`τ = 4.96`) | **`34.45 tok/s` (`τ = 4.90`)** | **同 $\tau$ 提速 `+20.3%`** |
+| **无投机 Decode 基线 / 数学投机 A/B** | `8.51 t/s` / `25.56 t/s` (单测 A/B) | **`8.88–8.95 t/s`（~99% 物理上限）** / **`27.50–46.13 t/s`**（数学 `5.17×`, `exact=True`） | 基线 **`+5.2%`**，投机大幅跃升 |
+| **WikiText-2 16 窗短 PPL（128-tok 批量打分）** | `~75 tok/s` (`~55 s`) | **`PPL = 7.9641 ± 0.3359`**（Top-1 `55.42%`）· **`353.0 t/s` (`11.60 s`)** | **4.7× 提速且精度无损** |
+| **100K 档位峰值显存** | `~38.4 GiB` | **`37.04–37.23 GiB`** | **省 `~1.38 GiB`（`lm_head` + `decode_partials`）** |
+
+---
+
+## 四、回归验证与复现命令
+
+```bash
+cd /home/wangyh/workspace/Omni-Runtime
+
+# 1. 编译守护进程与离线 PPL 工具
+./script/build.sh --target //app:omni_chat_daemon --target //app:omni_ppl_eval
+
+# 2. 运行 FP8 GEMM 与融合/量化去重单测
+bazel test -c opt //Omni-Runtime/kernels/ops/linear:linear_test --test_filter='Fp8Gemm*' --test_output=errors
+
+# 3. 运行 FP8 与 NVFP4 双模型端到端回归测试
+./script/run_test.sh --target //example:qwen3.8_27B_fp8_inference_test --test-output all
+./script/run_test.sh --target //example:qwen3.8_27B_nvfp4_inference_test --test-output errors
+
+# 4. 启动 Web 对话与评估工作台
+./script/run_chat.sh --model qwen3.8-27b-fp8 --port 8080
+```
+
+---
+
+<a id="historical-fp8-archive"></a>
+
+## 五、历史归档：初始 FP8 集成、数值契约与 2026-11 早期记录
+
+> **Historical Note**: 以下章节完整保留 2026-11 初始集成阶段为逐 bit 对齐 PyTorch 参考实现而撰写的环境准备、数值契约与早期 Roofline 分析；2026-12 生产路径已演进为上述 `Fp8GemmLinear` 原生 Tensor Core + `SplitKMultiQueryDecode256Impl` + 在线 SoA `Q8_0` `lm_head` + DSpine 投机解码架构。
 
 The checkpoint uses the `qwen3_5` architecture: 64 language layers (48 gated
 delta-net and 16 full-attention layers) and a 27-layer vision transformer.

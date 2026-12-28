@@ -306,7 +306,8 @@ TEST(QuantizedValidationTest, RejectsInvalidPackedNvfp4Layouts) {
                                              .is_ggml_rounding = true,
                                              .is_packed_nvfp4 = true};
   EXPECT_TRUE(runtime::ValidateQuantized(quantize, sizeof(float)));
-  EXPECT_FALSE(runtime::ValidateQuantized(quantize, sizeof(backend::Float16)));
+  EXPECT_TRUE(runtime::ValidateQuantized(quantize, sizeof(backend::BFloat16)));
+  EXPECT_FALSE(runtime::ValidateQuantized(quantize, sizeof(double)));
   auto invalid_quantize = quantize;
   invalid_quantize.output = view.Slice(0U, 35U);
   EXPECT_FALSE(runtime::ValidateQuantized(invalid_quantize, sizeof(float)));
@@ -337,7 +338,8 @@ TEST(QuantizedValidationTest, RejectsInvalidPackedNvfp4Layouts) {
                                         .activation_block_size = 16,
                                         .is_packed_nvfp4 = true};
   EXPECT_TRUE(runtime::ValidateQuantized(linear, sizeof(float)));
-  EXPECT_FALSE(runtime::ValidateQuantized(linear, sizeof(backend::Float16)));
+  EXPECT_TRUE(runtime::ValidateQuantized(linear, sizeof(backend::BFloat16)));
+  EXPECT_FALSE(runtime::ValidateQuantized(linear, sizeof(double)));
   auto invalid_linear = linear;
   invalid_linear.input = view.Slice(0U, 35U);
   EXPECT_FALSE(runtime::ValidateQuantized(invalid_linear, sizeof(float)));

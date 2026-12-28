@@ -31,10 +31,16 @@ struct LogitsEvalHooks final {
       verify_chunk;
   std::function<bool(const int32_t chunk_len, const int32_t next_token)> commit_chunk;
   std::function<bool(const int32_t input_token, double *const elapsed_ms)> decode_single;
+  // Optional fast batched prefill-logits hook: advances state by chunk_tokens starting at
+  // start_pos and writes [chunk_tokens.size(), vocabulary_size] logits into *logits_out.
+  std::function<bool(const std::vector<int32_t> &chunk_tokens, const int32_t start_pos,
+                     const memory::Buffer **logits_out, double *const elapsed_ms)>
+      eval_logits_chunk;
   const memory::Buffer *logits_buffer = nullptr;
   backend::ScalarType scalar_type = backend::ScalarType::kFloat32;
   int32_t vocabulary_size = 0;
   int32_t max_verify_tokens = 8;
+  int32_t max_eval_chunk_tokens = 0;
   std::string backend_name;
 };
 

@@ -87,24 +87,39 @@ __global__ __launch_bounds__(256) void QuantizeActivationFp8Impl(const T *const 
 // - 2-stage cp.async.cg.shared.global double buffering across K=128 blocks
 // - Per-128K block-end FP32 scale promotion (1x128 activation scale x 128x128 weight scale)
 template <typename T, int32_t kIsAligned, int32_t kBlockM, int32_t kBlockN>
-__global__ __launch_bounds__(128) void Fp8TensorGemmImpl(
+__global__ __launch_bounds__(kBlockM == 128 ? 256 : 128) void Fp8TensorGemmImpl(
     const uint8_t *const activation, const float *const activation_scales,
     const uint8_t *const weight, const float *const weight_scales, const int32_t rows,
     const int32_t inner, const int32_t columns, T *const output) {
-  static_assert(kBlockM == 16 || kBlockM == 64);
-  static_assert(kBlockN == 64);
+  static_assert(kBlockM == 16 || kBlockM == 32 || kBlockM == 64 || kBlockM == 128);
+  static_assert(kBlockN == 64 || kBlockN == 128);
   constexpr int32_t kStages = 2;
   constexpr int32_t kSmemStride = 144;
-  constexpr int32_t kWarpTilesM = kBlockM == 64 ? 2 : 1;
-  constexpr int32_t kWarpTilesN = kBlockM == 64 ? 4 : 2;
-  __shared__ __align__(16) uint8_t smem_a[kStages][kBlockM][kSmemStride];
-  __shared__ __align__(16) uint8_t smem_b[kStages][kBlockN][kSmemStride];
+  constexpr int32_t kThreads = kBlockM == 128 ? 256 : 128;
+  constexpr int32_t kLoadRowStep = kThreads >> 3;
+  constexpr int32_t kWarpTilesM = kBlockM >= 64 ? 2 : 1;
+  constexpr int32_t kWarpTilesN = kBlockN == 128 ? 8 : (kBlockM >= 32 ? 4 : 2);
+  constexpr bool kUseDynamicSmem = (kStages * (kBlockM + kBlockN) * kSmemStride) > (48 * 1024);
+  constexpr int32_t kStaticA = kUseDynamicSmem ? 1 : (kStages * kBlockM * kSmemStride);
+  constexpr int32_t kStaticB = kUseDynamicSmem ? 1 : (kStages * kBlockN * kSmemStride);
+  __shared__ __align__(16) uint8_t static_smem_a[kStaticA];
+  __shared__ __align__(16) uint8_t static_smem_b[kStaticB];
+  extern __shared__ __align__(16) uint8_t dynamic_smem[];
+  uint8_t *const smem_a_base = kUseDynamicSmem ? dynamic_smem : static_smem_a;
+  uint8_t *const smem_b_base =
+      kUseDynamicSmem ? (dynamic_smem + kStages * kBlockM * kSmemStride) : static_smem_b;
+  const auto smem_a_ptr = [&](const int32_t st, const int32_t r) -> uint8_t * {
+    return smem_a_base + (st * kBlockM + r) * kSmemStride;
+  };
+  const auto smem_b_ptr = [&](const int32_t st, const int32_t c) -> uint8_t * {
+    return smem_b_base + (st * kBlockN + c) * kSmemStride;
+  };
 
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
-  const int32_t warp_m = kBlockM == 64 ? (warp >> 1) : 0;
-  const int32_t warp_n = kBlockM == 64 ? (warp & 1) : warp;
+  const int32_t warp_m = kBlockM >= 32 ? (warp >> 1) : 0;
+  const int32_t warp_n = kBlockM >= 32 ? (warp & 1) : warp;
   const int32_t warp_row_base = warp_m * (kWarpTilesM * 16);
   const int32_t warp_col_base = warp_n * (kWarpTilesN * 8);
 
@@ -121,20 +136,20 @@ __global__ __launch_bounds__(128) void Fp8TensorGemmImpl(
     const int32_t local_row_step = tid >> 3;
     const int32_t local_col_bytes = (tid & 7) * 16;
 #pragma unroll
-    for (int32_t row_off = 0; row_off < kBlockM; row_off += 16) {
+    for (int32_t row_off = 0; row_off < kBlockM; row_off += kLoadRowStep) {
       const int32_t r = row_off + local_row_step;
       const int32_t g_row = row_start + r;
       Copy16AsyncOrSync<1>(
-          &smem_a[stage][r][local_col_bytes],
+          smem_a_ptr(stage, r) + local_col_bytes,
           activation + static_cast<uint64_t>(g_row) * inner + k_offset + local_col_bytes,
           g_row < rows);
     }
 #pragma unroll
-    for (int32_t col_off = 0; col_off < kBlockN; col_off += 16) {
+    for (int32_t col_off = 0; col_off < kBlockN; col_off += kLoadRowStep) {
       const int32_t c = col_off + local_row_step;
       const int32_t g_col = col_start + c;
       Copy16AsyncOrSync<kIsAligned>(
-          &smem_b[stage][c][local_col_bytes],
+          smem_b_ptr(stage, c) + local_col_bytes,
           weight + static_cast<uint64_t>(g_col) * inner + k_offset + local_col_bytes,
           g_col < columns);
     }
@@ -165,13 +180,13 @@ __global__ __launch_bounds__(128) void Fp8TensorGemmImpl(
       uint32_t a_frag[kWarpTilesM][4];
 #pragma unroll
       for (int32_t tm = 0; tm < kWarpTilesM; ++tm) {
-        LoadLeft(reinterpret_cast<const __half *>(&smem_a[stage][0][0]), kSmemStride / 2,
+        LoadLeft(reinterpret_cast<const __half *>(smem_a_ptr(stage, 0)), kSmemStride / 2,
                  (warp_row_base / 16) + tm, lane, d / 2, a_frag[tm]);
       }
 #pragma unroll
       for (int32_t tn = 0; tn < kWarpTilesN; ++tn) {
         uint32_t b_frag[2];
-        LoadRight(reinterpret_cast<const __half *>(&smem_b[stage][0][0]), kSmemStride / 2,
+        LoadRight(reinterpret_cast<const __half *>(smem_b_ptr(stage, 0)), kSmemStride / 2,
                   (warp_col_base / 8) + tn, lane, d / 2, b_frag);
 #pragma unroll
         for (int32_t tm = 0; tm < kWarpTilesM; ++tm) {
@@ -272,7 +287,21 @@ __global__ __launch_bounds__(256) void Fp8StreamGemvImpl(
     for (int32_t r = 0; r < kRows; ++r) {
       const T *const x_ptr = input + static_cast<uint64_t>(r) * inner + first;
       float block_dot = 0.0F;
-      if constexpr (sizeof(T) == 2U) {
+      if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        const uint4 x_lo = *reinterpret_cast<const uint4 *>(x_ptr);
+        const uint4 x_hi = *reinterpret_cast<const uint4 *>(x_ptr + 8);
+        const __nv_bfloat162 *const b0 = reinterpret_cast<const __nv_bfloat162 *>(&x_lo);
+        const __nv_bfloat162 *const b1 = reinterpret_cast<const __nv_bfloat162 *>(&x_hi);
+#pragma unroll
+        for (int32_t i = 0; i < 4; ++i) {
+          const float2 f0 = __bfloat1622float2(b0[i]);
+          const float2 f1 = __bfloat1622float2(b1[i]);
+          block_dot = fmaf(f0.x, w_vals[i * 2], block_dot);
+          block_dot = fmaf(f0.y, w_vals[i * 2 + 1], block_dot);
+          block_dot = fmaf(f1.x, w_vals[8 + i * 2], block_dot);
+          block_dot = fmaf(f1.y, w_vals[8 + i * 2 + 1], block_dot);
+        }
+      } else if constexpr (sizeof(T) == 2U) {
         const uint4 x_lo = *reinterpret_cast<const uint4 *>(x_ptr);
         const uint4 x_hi = *reinterpret_cast<const uint4 *>(x_ptr + 8);
         const T *const xv0 = reinterpret_cast<const T *>(&x_lo);
@@ -296,6 +325,115 @@ __global__ __launch_bounds__(256) void Fp8StreamGemvImpl(
     const float total = WarpReduceSum(sums[r]);
     if (lane == 0) {
       output[static_cast<uint64_t>(r) * columns + column] = FromFloat<T>(total);
+    }
+  }
+}
+
+// Fused FP8 Gate + Up + SwiGLU streaming GEMV for M=1..8 decode/verify.
+// Reads each activation once, streams gate/up FP8 weights together, and computes SiLU(gate)*up in
+// registers without writing intermediate gate/up tensors to global memory.
+template <typename T, int32_t kRows, int32_t kIsAligned>
+__global__ __launch_bounds__(256) void Fp8StreamGateUpSwiGluImpl(
+    const T *const input, const uint8_t *const gate_weight, const float *const gate_scales,
+    const uint8_t *const up_weight, const float *const up_scales, const int32_t inner,
+    const int32_t columns, T *const output) {
+  const int32_t warp = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t column = blockIdx.x * 8 + warp;
+  if (column >= columns) {
+    return;
+  }
+  const int32_t blocks = inner / 128;
+  const int32_t scale_row = column / 128;
+  const uint64_t row_off = static_cast<uint64_t>(column) * inner;
+  const uint8_t *const g_row = gate_weight + row_off;
+  const uint8_t *const u_row = up_weight + row_off;
+  const int32_t block_lane = lane & 7;
+  const int32_t warp_block = lane >> 3;
+  float gate_sums[kRows] = {};
+  float up_sums[kRows] = {};
+  for (int32_t block = warp_block; block < blocks; block += 4) {
+    const int32_t first = block * 128 + block_lane * 16;
+    uint32_t g_words[4];
+    uint32_t u_words[4];
+    if constexpr (kIsAligned != 0) {
+      const uint4 gp = matmul_kernel::LoadGemvWeight<true>(g_row + first);
+      const uint4 up = matmul_kernel::LoadGemvWeight<true>(u_row + first);
+      g_words[0] = gp.x;
+      g_words[1] = gp.y;
+      g_words[2] = gp.z;
+      g_words[3] = gp.w;
+      u_words[0] = up.x;
+      u_words[1] = up.y;
+      u_words[2] = up.z;
+      u_words[3] = up.w;
+    } else {
+      const uint8_t *const gs = g_row + first;
+      const uint8_t *const us = u_row + first;
+#pragma unroll
+      for (int32_t v = 0; v < 4; ++v) {
+        g_words[v] = static_cast<uint32_t>(gs[v * 4]) |
+                     (static_cast<uint32_t>(gs[v * 4 + 1]) << 8U) |
+                     (static_cast<uint32_t>(gs[v * 4 + 2]) << 16U) |
+                     (static_cast<uint32_t>(gs[v * 4 + 3]) << 24U);
+        u_words[v] = static_cast<uint32_t>(us[v * 4]) |
+                     (static_cast<uint32_t>(us[v * 4 + 1]) << 8U) |
+                     (static_cast<uint32_t>(us[v * 4 + 2]) << 16U) |
+                     (static_cast<uint32_t>(us[v * 4 + 3]) << 24U);
+      }
+    }
+    float gw[16];
+    float uw[16];
+#pragma unroll
+    for (int32_t v = 0; v < 4; ++v) {
+      DecodeFp8x4(g_words[v], gw + v * 4);
+      DecodeFp8x4(u_words[v], uw + v * 4);
+    }
+    const uint64_t scale_idx = static_cast<uint64_t>(scale_row) * blocks + block;
+    const float g_scale = gate_scales[scale_idx];
+    const float u_scale = up_scales[scale_idx];
+#pragma unroll
+    for (int32_t r = 0; r < kRows; ++r) {
+      const T *const x_ptr = input + static_cast<uint64_t>(r) * inner + first;
+      float g_dot = 0.0F;
+      float u_dot = 0.0F;
+      if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        const uint4 x_lo = *reinterpret_cast<const uint4 *>(x_ptr);
+        const uint4 x_hi = *reinterpret_cast<const uint4 *>(x_ptr + 8);
+        const __nv_bfloat162 *const b0 = reinterpret_cast<const __nv_bfloat162 *>(&x_lo);
+        const __nv_bfloat162 *const b1 = reinterpret_cast<const __nv_bfloat162 *>(&x_hi);
+#pragma unroll
+        for (int32_t i = 0; i < 4; ++i) {
+          const float2 f0 = __bfloat1622float2(b0[i]);
+          const float2 f1 = __bfloat1622float2(b1[i]);
+          g_dot = fmaf(f0.x, gw[i * 2], g_dot);
+          g_dot = fmaf(f0.y, gw[i * 2 + 1], g_dot);
+          g_dot = fmaf(f1.x, gw[8 + i * 2], g_dot);
+          g_dot = fmaf(f1.y, gw[8 + i * 2 + 1], g_dot);
+          u_dot = fmaf(f0.x, uw[i * 2], u_dot);
+          u_dot = fmaf(f0.y, uw[i * 2 + 1], u_dot);
+          u_dot = fmaf(f1.x, uw[8 + i * 2], u_dot);
+          u_dot = fmaf(f1.y, uw[8 + i * 2 + 1], u_dot);
+        }
+      } else {
+#pragma unroll
+        for (int32_t i = 0; i < 16; ++i) {
+          const float xv = ToFloat(x_ptr[i]);
+          g_dot = fmaf(xv, gw[i], g_dot);
+          u_dot = fmaf(xv, uw[i], u_dot);
+        }
+      }
+      gate_sums[r] = fmaf(g_dot, g_scale, gate_sums[r]);
+      up_sums[r] = fmaf(u_dot, u_scale, up_sums[r]);
+    }
+  }
+#pragma unroll
+  for (int32_t r = 0; r < kRows; ++r) {
+    const float g_tot = WarpReduceSum(gate_sums[r]);
+    const float u_tot = WarpReduceSum(up_sums[r]);
+    if (lane == 0) {
+      const float silu_g = __fdividef(g_tot, 1.0F + __expf(-g_tot));
+      output[static_cast<uint64_t>(r) * columns + column] = FromFloat<T>(silu_g * u_tot);
     }
   }
 }

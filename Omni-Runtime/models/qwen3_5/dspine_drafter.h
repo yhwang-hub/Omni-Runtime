@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -92,6 +93,7 @@ public:
   bool Reset();
   bool SaveState(StateSnapshot *const snapshot) const;
   bool RestoreState(const StateSnapshot &snapshot);
+  bool AdvanceRingPositionOnly(const int32_t token_count);
   bool AppendContext(const backend::DeviceView &tapped_hidden, const int32_t token_count);
   bool Propose(const int32_t anchor_token, const int32_t max_draft_tokens,
                std::vector<int32_t> *const draft_tokens, double *const elapsed_ms);
@@ -100,12 +102,22 @@ public:
     return block_size_;
   }
 
+  int32_t sliding_window() const {
+    return model_.config().sliding_window;
+  }
+
+  int32_t tap_concat_dim() const {
+    return static_cast<int32_t>(model_.config().target_layer_ids.size()) *
+           model_.config().hidden_size;
+  }
+
   const std::string &error_message() const {
     return error_message_;
   }
 
 private:
   static constexpr int32_t kContextChunkTokens = 512;
+  static constexpr int32_t kMaxAppendGraphTokens = 8;
 
   struct LayerRing final {
     memory::BufferPtr key_cache;
@@ -113,6 +125,7 @@ private:
   };
 
   bool Allocate(const std::string &name, const size_t bytes, size_t *const gpu_memory_bytes);
+  bool PrepareAppendPlan(const backend::DeviceView &tapped_hidden, const int32_t count);
   bool PrepareDraftPlan(const WeightStorage &target_embed_weight,
                         const WeightStorage &target_head_weight, const bool is_target_head_soa);
   backend::DeviceView WeightView(const std::string &name) const;
@@ -126,6 +139,8 @@ private:
   std::vector<LayerRing> rings_;
   std::unordered_map<std::string, memory::BufferPtr> buffers_;
   std::unique_ptr<backend::ExecutionPlan> draft_plan_;
+  backend::DeviceView append_tapped_view_;
+  std::array<std::unique_ptr<backend::ExecutionPlan>, kMaxAppendGraphTokens + 1> append_plans_;
   std::string error_message_;
 };
 

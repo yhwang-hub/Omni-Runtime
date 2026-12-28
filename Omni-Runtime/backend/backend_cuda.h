@@ -84,17 +84,25 @@ private:
   bool QuantizedMatmul(const QuantizedLinear &operation);
   bool Q8BfloatMatmul(const QuantizedLinear &operation);
   bool Fp8Matmul(const ScalarType type, const Fp8Linear &operation);
-  bool Fp8GemmMatmul(const ScalarType type, const Fp8GemmLinear &operation);
+  bool Fp8GemmMatmul(const ScalarType type, const Fp8GemmLinear &operation,
+                     const bool skip_quantize = false);
   bool ChunkDeltaNet(const GatedDeltaNet &operation);
   bool LaunchLinear(const ScalarType type, const Linear &operation, const cublasHandle_t handle,
                     const Allocation &workspace, const cudaStream_t stream);
   bool BiasedLinear(const ScalarType type, const Linear &operation);
+  void InvalidateFp8QuantCache() {
+    const std::lock_guard<std::mutex> lock(compute_mutex_);
+    has_last_fp8_quant_ = false;
+  }
+
   cublasHandle_t blas_handle_ = nullptr;
   std::mutex compute_mutex_;
   cublasLtHandle_t linear_handle_ = nullptr;
   Allocation linear_workspace_;
   std::map<std::array<uint64_t, 2U>, std::unique_ptr<MatmulWorkspace>> quantized_workspaces_;
   std::map<std::array<uint64_t, 3U>, std::unique_ptr<MatmulWorkspace>> fp8_workspaces_;
+  bool has_last_fp8_quant_ = false;
+  std::array<uint64_t, 3U> last_fp8_quant_key_ = {};
   std::map<std::array<uint64_t, 2U>, std::unique_ptr<MatmulWorkspace>> biased_workspaces_;
   std::map<std::array<uint64_t, 3U>, std::unique_ptr<MatmulWorkspace>> delta_workspaces_;
   std::array<cudaEvent_t, 2U> linear_events_ = {};

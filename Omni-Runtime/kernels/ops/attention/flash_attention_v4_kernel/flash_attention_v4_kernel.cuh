@@ -69,4 +69,20 @@ __global__ void BlackwellAttentionImpl(const T *const query, const T *const key,
       head_dim, is_causal, 0, output + batch_index * query_batch_stride);
 }
 
+template <typename S, int32_t kDimensions, int32_t kKeys, int32_t kStages>
+__global__ void BlackwellHalfAttentionImpl(const S *const query, const __half *const key,
+                                           const __half *const value, const int32_t query_tokens,
+                                           const int32_t query_heads, const int32_t kv_heads,
+                                           const int32_t cached_tokens,
+                                           const int32_t start_position, const int32_t head_dim,
+                                           const bool is_causal,
+                                           const int32_t *const cache_position, S *const output) {
+  const int32_t position = cache_position != nullptr ? *cache_position : start_position;
+  const int32_t count = cache_position != nullptr ? position + query_tokens : cached_tokens;
+  flash_attention_v2_kernel::RunTensorAttention<__half, kDimensions, kKeys, kStages,
+                                                AsynchronousStaging, 0>(
+      query, key, value, query_tokens, query_heads, kv_heads, count, position, head_dim, is_causal,
+      0, output);
+}
+
 } // namespace omni_runtime::kernels::flash_attention_v4_kernel

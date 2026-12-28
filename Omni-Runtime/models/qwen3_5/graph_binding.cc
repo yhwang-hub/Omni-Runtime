@@ -72,7 +72,8 @@ bool Qwen35Executor::BindLayer(const int32_t layer, const bool is_verify,
 bool Qwen35Executor::MakeLanguageNodes(const int32_t tokens, const int32_t start,
                                        const bool is_decode, const bool is_verify,
                                        std::vector<backend::ComputeNode> *const embedding,
-                                       std::vector<backend::ComputeNode> *const nodes) {
+                                       std::vector<backend::ComputeNode> *const nodes,
+                                       const bool include_sampling) {
   OMNI_RETURN_VAL_IF(nodes == nullptr || (!is_decode && !is_verify && embedding == nullptr) ||
                          tokens <= 0 || tokens > kPrefillBatchTokens,
                      SetError("invalid language graph output or batch size"));
@@ -80,7 +81,8 @@ bool Qwen35Executor::MakeLanguageNodes(const int32_t tokens, const int32_t start
   const auto &c = model_.model_config();
   const int32_t recurrent = c.recurrent_value_heads * c.recurrent_head_size;
   const int32_t channels = recurrent + 2 * c.recurrent_key_heads * c.recurrent_head_size;
-  const bool use_cache_position = is_decode || is_verify;
+  const bool use_cache_position = is_decode || is_verify || start < 0;
+  const int32_t safe_start = std::max(0, start);
   const backend::DeviceView last_hidden = View("hidden").Slice(
       static_cast<size_t>(tokens - 1) * c.hidden_size * backend::ElementBytes(ComputeType()),
       static_cast<size_t>(c.hidden_size) * backend::ElementBytes(ComputeType()));
@@ -92,6 +94,7 @@ bool Qwen35Executor::MakeLanguageNodes(const int32_t tokens, const int32_t start
       {"is_quantized_decode", tokens <= 8},
       {"is_soa_weight",
        context_.backend->kind() == backend::BackendKind::kCuda && !c.has_fp8_weights},
+      {"is_output_soa", model_.is_output_weight_soa()},
       {"ffn_size", c.feed_forward_size},
       {"query_heads", c.query_head_count},
       {"kv_heads", c.key_value_head_count},
@@ -116,8 +119,9 @@ bool Qwen35Executor::MakeLanguageNodes(const int32_t tokens, const int32_t start
       {"rope_h", c.mrope_sections[1]},
       {"rope_w", c.mrope_sections[2]},
       {"capacity", model_.config().max_context_tokens()},
-      {"start_position", start},
-      {"cached_tokens", use_cache_position ? model_.config().max_context_tokens() : start + tokens},
+      {"start_position", safe_start},
+      {"cached_tokens",
+       use_cache_position ? model_.config().max_context_tokens() : safe_start + tokens},
       {"vocabulary", c.vocabulary_size},
       {"hidden_values", static_cast<uint64_t>(tokens) * c.hidden_size},
       {"ffn_values", static_cast<uint64_t>(tokens) * c.feed_forward_size},
@@ -140,10 +144,13 @@ bool Qwen35Executor::MakeLanguageNodes(const int32_t tokens, const int32_t start
   if (embedding != nullptr) {
     embedding->clear();
   }
+  const std::vector<std::string> main_sections =
+      include_sampling ? std::vector<std::string>{"language", "sampling"}
+                       : std::vector<std::string>{"language"};
   OMNI_RETURN_VAL_IF(
       !graph_config_.AppendSections({"embedding"}, bindings, bind_layer,
                                     (is_decode || is_verify) ? nodes : embedding) ||
-          !graph_config_.AppendSections({"language", "sampling"}, bindings, bind_layer, nodes),
+          !graph_config_.AppendSections(main_sections, bindings, bind_layer, nodes),
       false);
   if (is_decode) {
     OMNI_RETURN_VAL_IF(!graph_config_.AppendSections({"decode"}, bindings, bind_layer, nodes),

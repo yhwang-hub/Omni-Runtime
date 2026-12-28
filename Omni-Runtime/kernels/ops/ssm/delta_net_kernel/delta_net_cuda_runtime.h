@@ -45,7 +45,7 @@ template <typename T> struct CudaOperator<T, backend::GatedDeltaNet> final {
             backend::cuda_internal::CudaAddress<float>(args.state) == nullptr ||
             backend::cuda_internal::CudaAddress<T>(args.output) == nullptr,
         false);
-    if (args.is_chunked && args.token_count > 8) {
+    if (args.is_chunked && args.token_count > 32) {
       OMNI_RETURN_VAL_IF_LOG(args.head_size != 128, false, ERROR,
                              "Chunked delta net requires 128-value heads");
       return CudaKernelRuntime::CompileAndLaunch(

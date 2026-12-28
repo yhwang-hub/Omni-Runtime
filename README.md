@@ -200,7 +200,8 @@ Omni-Runtime/
 | [docs/decode_optimization_and_speculative_decoding.md](docs/decode_optimization_and_speculative_decoding.md) | Decode Roofline 性能优化、FP8/NVFP4/GDN 算子与无损投机解码 |
 | [docs/architecture_and_parallel_execution.md](docs/architecture_and_parallel_execution.md) | 模块边界、后端中立 Projection 并行与运行时封装 |
 | [docs/multi_turn_and_chat_app.md](docs/multi_turn_and_chat_app.md) | 多轮对话状态复用（KV/GDN/DSpine/ViT Prefix Cache）与聊天应用架构 |
-| [docs/qwen3_8_fp8.md](docs/qwen3_8_fp8.md) | Qwen3.8-27B-FP8 模型适配与实测数据 |
+| [docs/qwen3_8_fp8.md](docs/qwen3_8_fp8.md) | Qwen3.8-27B-FP8 全链路优化复盘（Split-K GQA、在线 SoA Q8_0 词头、64L FFN 融合、`128×64` FP8 GEMM、量化去重与冷启动预热） |
+| [docs/qwen3_8_nvfp4.md](docs/qwen3_8_nvfp4.md) | Qwen3.8-27B-NVFP4 评估驱动全链路优化复盘（长上下文 GQA 核、常驻 Prefill/Replay 图、BF16 切换与批量 PPL 提速） |
 | [docs/build_and_test_guide.md](docs/build_and_test_guide.md) | Bazel 构建、测试目标与回归验证指南 |
 | [docs/model_evaluation_guide.md](docs/model_evaluation_guide.md) | 模型效果评估体系、指标详解、Web/CLI 使用指南与 Qwen4-35B-A3B-FP8 优化实战案例 |
 | [docs/alpamayo2_edge.md](docs/alpamayo2_edge.md) | NVIDIA Alpamayo2-Edge VLA 架构、算子、智驾推理流程、GB10 性能优化与 Web VLA 评估系统全解 |

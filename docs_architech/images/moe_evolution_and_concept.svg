@@ -1,0 +1,228 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 680" width="1320" height="680">
+  <defs>
+    <style>
+      .title { font: 700 22px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .subtitle { font: 400 13px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #475569; }
+      .col-title { font: 700 16px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .col-sub { font: 500 12px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #475569; }
+      .box-title { font: 700 13px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .box-text { font: 400 11.5px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #334155; }
+      .badge { font: 700 11px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #ffffff; }
+      .mono { font: 600 11.5px "JetBrains Mono", "Fira Code", monospace; fill: #1e293b; }
+      .note-title { font: 700 12px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; }
+      .note-text { font: 400 11.5px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #334155; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706"/>
+    </marker>
+    <filter id="shadow" x="-5%" y="-5%" width="110%" height="110%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+
+  <rect width="1320" height="680" rx="14" fill="#f8fafc"/>
+  <text x="660" y="38" text-anchor="middle" class="title">从稠密模型（Dense）到 Qwen4 细粒度混合专家（Fine-Grained MoE）架构演进</text>
+  <text x="660" y="60" text-anchor="middle" class="subtitle">直观理解：把“一位全能博士独立做所有题”升级为“1 位全科助教（共享专家）+ 256 位专科教授中按需点 8 人会诊（路由专家）”</text>
+
+  <!-- Column 1: Dense Model -->
+  <g transform="translate(24, 82)">
+    <rect width="380" height="574" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5" filter="url(#shadow)"/>
+    <rect width="380" height="56" rx="12" fill="#f1f5f9"/>
+    <rect y="44" width="380" height="12" fill="#f1f5f9"/>
+    <text x="190" y="25" text-anchor="middle" class="col-title">① 传统稠密模型 (Dense FFN)</text>
+    <text x="190" y="45" text-anchor="middle" class="col-sub">代表：LLaMA / Qwen3-8B / Qwen3.8-27B</text>
+
+    <!-- Input Token -->
+    <rect x="95" y="76" width="190" height="44" rx="8" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.5"/>
+    <text x="190" y="96" text-anchor="middle" class="box-title">输入 Token 隐状态 x</text>
+    <text x="190" y="112" text-anchor="middle" class="mono">shape: [1, D]</text>
+    <line x1="190" y1="120" x2="190" y2="156" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+
+    <!-- Huge Dense FFN -->
+    <rect x="42" y="160" width="296" height="196" rx="10" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
+    <text x="190" y="188" text-anchor="middle" class="box-title" fill="#1d4ed8">单一巨型 FFN（全参数激活）</text>
+    <rect x="64" y="204" width="252" height="36" rx="6" fill="#ffffff" stroke="#93c5fd"/>
+    <text x="190" y="227" text-anchor="middle" class="mono">Gate / Up Proj: D → 4D~8D</text>
+    <rect x="64" y="252" width="252" height="30" rx="6" fill="#eff6ff" stroke="#93c5fd"/>
+    <text x="190" y="272" text-anchor="middle" class="mono">SwiGLU: SiLU(gate) ⊙ up</text>
+    <rect x="64" y="294" width="252" height="36" rx="6" fill="#ffffff" stroke="#93c5fd"/>
+    <text x="190" y="317" text-anchor="middle" class="mono">Down Proj: 4D~8D → D</text>
+
+    <rect x="108" y="338" width="164" height="22" rx="11" fill="#2563eb"/>
+    <text x="190" y="353" text-anchor="middle" class="badge">100% 权重每个 Token 全算</text>
+
+    <line x1="190" y1="360" x2="190" y2="394" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+
+    <!-- Output -->
+    <rect x="95" y="398" width="190" height="40" rx="8" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
+    <text x="190" y="423" text-anchor="middle" class="box-title">输出向量 y [1, D]</text>
+
+    <!-- Pros & Cons -->
+    <rect x="20" y="454" width="340" height="104" rx="8" fill="#fff7ed" stroke="#fed7aa"/>
+    <text x="34" y="474" class="note-title" fill="#c2410c">核心瓶颈：参数量与计算量强绑定</text>
+    <text x="34" y="494" class="note-text">• 想变聪明必须扩参数（如 35B），但每生成 1 个词</text>
+    <text x="42" y="511" class="note-text">都要把全部 35B 权重从显存搬运并算一遍。</text>
+    <text x="34" y="530" class="note-text">• 在统一内存/消费级 GPU 上很快撞上显存带宽墙</text>
+    <text x="42" y="547" class="note-text">（例：Qwen3.8-27B 无投机仅 ~8.5-11.6 tok/s）。</text>
+  </g>
+
+  <!-- Column 2: Coarse-Grained MoE -->
+  <g transform="translate(428, 82)">
+    <rect width="380" height="574" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5" filter="url(#shadow)"/>
+    <rect width="380" height="56" rx="12" fill="#fef3c7"/>
+    <rect y="44" width="380" height="12" fill="#fef3c7"/>
+    <text x="190" y="25" text-anchor="middle" class="col-title">② 传统粗粒度 MoE (GShard / Mixtral)</text>
+    <text x="190" y="45" text-anchor="middle" class="col-sub">代表：Mixtral 8×7B（8 大专家选 Top-2）</text>
+
+    <!-- Input -->
+    <rect x="95" y="76" width="190" height="40" rx="8" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.5"/>
+    <text x="190" y="101" text-anchor="middle" class="box-title">输入 Token 隐状态 x</text>
+    <line x1="190" y1="116" x2="190" y2="142" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+
+    <!-- Router -->
+    <rect x="75" y="146" width="230" height="44" rx="8" fill="#fef3c7" stroke="#d97706" stroke-width="1.8"/>
+    <text x="190" y="165" text-anchor="middle" class="box-title" fill="#b45309">门控路由器 Router (Linear + Softmax)</text>
+    <text x="190" y="182" text-anchor="middle" class="mono">Top-2 选中: E2(0.62), E5(0.38)</text>
+
+    <!-- Lines to 8 experts -->
+    <path d="M 140 190 L 105 228" stroke="#d97706" stroke-width="2.2" marker-end="url(#arrow-orange)"/>
+    <path d="M 240 190 L 235 228" stroke="#d97706" stroke-width="2.2" marker-end="url(#arrow-orange)"/>
+    <path d="M 105 190 L 42 228" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="4 3"/>
+    <path d="M 275 190 L 338 228" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="4 3"/>
+
+    <!-- 8 Large Experts -->
+    <g transform="translate(18, 232)">
+      <rect x="0" y="0" width="38" height="92" rx="6" fill="#f1f5f9" stroke="#cbd5e1"/>
+      <text x="19" y="50" text-anchor="middle" class="box-text" fill="#94a3b8">E0</text>
+      <rect x="44" y="0" width="38" height="92" rx="6" fill="#f1f5f9" stroke="#cbd5e1"/>
+      <text x="63" y="50" text-anchor="middle" class="box-text" fill="#94a3b8">E1</text>
+      <rect x="88" y="0" width="38" height="92" rx="6" fill="#fde68a" stroke="#d97706" stroke-width="2"/>
+      <text x="107" y="42" text-anchor="middle" class="box-title" fill="#92400e">E2</text>
+      <text x="107" y="60" text-anchor="middle" class="box-text" fill="#b45309">激活</text>
+      <rect x="132" y="0" width="38" height="92" rx="6" fill="#f1f5f9" stroke="#cbd5e1"/>
+      <text x="151" y="50" text-anchor="middle" class="box-text" fill="#94a3b8">E3</text>
+      <rect x="176" y="0" width="38" height="92" rx="6" fill="#f1f5f9" stroke="#cbd5e1"/>
+      <text x="195" y="50" text-anchor="middle" class="box-text" fill="#94a3b8">E4</text>
+      <rect x="220" y="0" width="38" height="92" rx="6" fill="#fde68a" stroke="#d97706" stroke-width="2"/>
+      <text x="239" y="42" text-anchor="middle" class="box-title" fill="#92400e">E5</text>
+      <text x="239" y="60" text-anchor="middle" class="box-text" fill="#b45309">激活</text>
+      <rect x="264" y="0" width="38" height="92" rx="6" fill="#f1f5f9" stroke="#cbd5e1"/>
+      <text x="283" y="50" text-anchor="middle" class="box-text" fill="#94a3b8">E6</text>
+      <rect x="308" y="0" width="38" height="92" rx="6" fill="#f1f5f9" stroke="#cbd5e1"/>
+      <text x="327" y="50" text-anchor="middle" class="box-text" fill="#94a3b8">E7</text>
+    </g>
+
+    <!-- Weighted Sum -->
+    <path d="M 125 324 L 175 352" stroke="#d97706" stroke-width="2" marker-end="url(#arrow-orange)"/>
+    <path d="M 257 324 L 205 352" stroke="#d97706" stroke-width="2" marker-end="url(#arrow-orange)"/>
+    <rect x="85" y="356" width="210" height="32" rx="8" fill="#fffbeb" stroke="#f59e0b"/>
+    <text x="190" y="376" text-anchor="middle" class="mono">y = 0.62·E2(x) + 0.38·E5(x)</text>
+    <line x1="190" y1="388" x2="190" y2="404" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+
+    <rect x="95" y="408" width="190" height="34" rx="8" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
+    <text x="190" y="430" text-anchor="middle" class="box-title">输出向量 y [1, D]</text>
+
+    <!-- Limitations -->
+    <rect x="20" y="454" width="340" height="104" rx="8" fill="#fefce8" stroke="#fde047"/>
+    <text x="34" y="474" class="note-title" fill="#a16207">两大局限（DeepSeekMoE 论文指出）：</text>
+    <text x="34" y="494" class="note-text">1. 知识混杂：仅 8 个大专家，每个被迫学多种混杂知识，</text>
+    <text x="48" y="511" class="note-text">组合数只有 C(8,2) = 28 种，专精度有限。</text>
+    <text x="34" y="530" class="note-text">2. 知识冗余：语法、标点等通用常识被重复背诵并存储</text>
+    <text x="48" y="547" class="note-text">在多个路由专家里，浪费宝贵参数容量。</text>
+  </g>
+
+  <!-- Column 3: Qwen4 Fine-Grained + Shared Expert MoE -->
+  <g transform="translate(832, 82)">
+    <rect width="464" height="574" rx="12" fill="#ffffff" stroke="#10b981" stroke-width="2.2" filter="url(#shadow)"/>
+    <rect width="464" height="56" rx="12" fill="#d1fae5"/>
+    <rect y="44" width="464" height="12" fill="#d1fae5"/>
+    <text x="232" y="25" text-anchor="middle" class="col-title" fill="#065f46">③ Qwen4-35B-A3B 细粒度 + 门控共享专家 MoE</text>
+    <text x="232" y="45" text-anchor="middle" class="col-sub" fill="#047857">256 个细粒度路由专家（Top-8）+ 1 个门控共享专家（恒激活）</text>
+
+    <!-- Input -->
+    <rect x="122" y="72" width="220" height="40" rx="8" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.5"/>
+    <text x="232" y="90" text-anchor="middle" class="box-title">输入 block_input x</text>
+    <text x="232" y="106" text-anchor="middle" class="mono">[T, 2048] (来自 HyperConnection Mix)</text>
+
+    <!-- Branch Left: Shared Expert | Branch Right: Router -->
+    <path d="M 165 112 L 88 144" stroke="#059669" stroke-width="2" marker-end="url(#arrow-green)"/>
+    <path d="M 285 112 L 308 144" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)"/>
+
+    <!-- Shared Expert Box -->
+    <rect x="16" y="148" width="144" height="174" rx="10" fill="#ecfdf5" stroke="#059669" stroke-width="2"/>
+    <rect x="30" y="156" width="116" height="20" rx="10" fill="#059669"/>
+    <text x="88" y="170" text-anchor="middle" class="badge">常驻共享专家 (BF16)</text>
+    <text x="88" y="196" text-anchor="middle" class="box-title" fill="#065f46">Shared Expert</text>
+    <text x="88" y="214" text-anchor="middle" class="mono">2048 → 512 → 2048</text>
+    <text x="88" y="232" text-anchor="middle" class="box-text">专注语法/常识/通用能力</text>
+    <rect x="26" y="246" width="124" height="36" rx="6" fill="#ffffff" stroke="#6ee7b7"/>
+    <text x="88" y="261" text-anchor="middle" class="box-text" fill="#047857">动态标量门控</text>
+    <text x="88" y="276" text-anchor="middle" class="mono">g_s = σ(W_s · x)</text>
+    <text x="88" y="308" text-anchor="middle" class="box-text" fill="#059669">每个 Token 必经此路</text>
+
+    <!-- Router + 256 Fine-Grained Experts -->
+    <rect x="174" y="148" width="274" height="44" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8"/>
+    <text x="311" y="167" text-anchor="middle" class="box-title" fill="#1d4ed8">Router: Linear(2048→256) + Softmax</text>
+    <text x="311" y="184" text-anchor="middle" class="mono">Top-8 选出 &amp; Renormalize (Σw_i = 1)</text>
+
+    <line x1="311" y1="192" x2="311" y2="212" stroke="#2563eb" stroke-width="2" marker-end="url(#arrow-blue)"/>
+
+    <!-- 256 Experts Grid -->
+    <rect x="174" y="216" width="274" height="106" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+    <text x="311" y="234" text-anchor="middle" class="box-title">256 个细粒度专科专家 (每专家仅 512 维)</text>
+    <text x="311" y="249" text-anchor="middle" class="box-text">权重格式：NVFP4 (4-bit) 或 FP8 (128×128 block)</text>
+
+    <!-- Mini grid representing 256 experts with 8 highlighted -->
+    <g transform="translate(186, 258)">
+      <!-- Row 1 -->
+      <rect x="0" y="0" width="18" height="14" rx="2" fill="#e2e8f0"/><rect x="22" y="0" width="18" height="14" rx="2" fill="#2563eb"/>
+      <rect x="44" y="0" width="18" height="14" rx="2" fill="#e2e8f0"/><rect x="66" y="0" width="18" height="14" rx="2" fill="#e2e8f0"/>
+      <rect x="88" y="0" width="18" height="14" rx="2" fill="#2563eb"/><rect x="110" y="0" width="18" height="14" rx="2" fill="#e2e8f0"/>
+      <rect x="132" y="0" width="18" height="14" rx="2" fill="#e2e8f0"/><rect x="154" y="0" width="18" height="14" rx="2" fill="#2563eb"/>
+      <rect x="176" y="0" width="18" height="14" rx="2" fill="#e2e8f0"/><rect x="198" y="0" width="18" height="14" rx="2" fill="#e2e8f0"/>
+      <rect x="220" y="0" width="30" height="14" rx="2" fill="#f1f5f9"/><text x="235" y="11" text-anchor="middle" class="box-text">...</text>
+      <!-- Row 2 -->
+      <rect x="0" y="19" width="18" height="14" rx="2" fill="#e2e8f0"/><rect x="22" y="19" width="18" height="14" rx="2" fill="#e2e8f0"/>
+      <rect x="44" y="19" width="18" height="14" rx="2" fill="#2563eb"/><rect x="66" y="19" width="18" height="14" rx="2" fill="#e2e8f0"/>
+      <rect x="88" y="19" width="18" height="14" rx="2" fill="#e2e8f0"/><rect x="110" y="19" width="18" height="14" rx="2" fill="#2563eb"/>
+      <rect x="132" y="19" width="18" height="14" rx="2" fill="#e2e8f0"/><rect x="154" y="19" width="18" height="14" rx="2" fill="#e2e8f0"/>
+      <rect x="176" y="19" width="18" height="14" rx="2" fill="#2563eb"/><rect x="198" y="19" width="18" height="14" rx="2" fill="#e2e8f0"/>
+      <rect x="220" y="19" width="30" height="14" rx="2" fill="#f1f5f9"/><text x="235" y="30" text-anchor="middle" class="box-text">...</text>
+      <!-- Row 3 -->
+      <rect x="0" y="38" width="18" height="14" rx="2" fill="#2563eb"/><rect x="22" y="38" width="18" height="14" rx="2" fill="#e2e8f0"/>
+      <rect x="44" y="38" width="18" height="14" rx="2" fill="#e2e8f0"/><rect x="66" y="38" width="18" height="14" rx="2" fill="#e2e8f0"/>
+      <rect x="88" y="38" width="18" height="14" rx="2" fill="#e2e8f0"/><rect x="110" y="38" width="18" height="14" rx="2" fill="#e2e8f0"/>
+      <rect x="132" y="38" width="18" height="14" rx="2" fill="#2563eb"/><rect x="154" y="38" width="18" height="14" rx="2" fill="#e2e8f0"/>
+      <rect x="176" y="38" width="18" height="14" rx="2" fill="#e2e8f0"/><rect x="198" y="38" width="18" height="14" rx="2" fill="#e2e8f0"/>
+      <text x="235" y="49" text-anchor="middle" class="mono" fill="#1d4ed8">8/256</text>
+    </g>
+
+    <!-- Combine -->
+    <path d="M 88 322 L 180 356" stroke="#059669" stroke-width="2.2" marker-end="url(#arrow-green)"/>
+    <path d="M 311 322 L 260 356" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+
+    <rect x="34" y="358" width="396" height="36" rx="8" fill="#ecfdf5" stroke="#10b981" stroke-width="1.8"/>
+    <text x="232" y="380" text-anchor="middle" class="mono">y = Σ_{i∈Top8} w_i · Expert_i(x) + σ(W_s·x) · Shared(x)</text>
+
+    <line x1="232" y1="394" x2="232" y2="408" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+    <rect x="92" y="410" width="280" height="32" rx="8" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
+    <text x="232" y="430" text-anchor="middle" class="box-title">输出 projected [T, 2048] → 注入 4 路残差流</text>
+
+    <!-- Advantages -->
+    <rect x="18" y="454" width="428" height="104" rx="8" fill="#ecfdf5" stroke="#6ee7b7"/>
+    <text x="32" y="474" class="note-title" fill="#065f46">Qwen4 细粒度 MoE 的惊人红利：</text>
+    <text x="32" y="494" class="note-text">• 组合爆炸：C(256, 8) ≈ 4.1 × 10¹⁴ 种专家组合，高度专业化！</text>
+    <text x="32" y="512" class="note-text">• 极低激活比：40 层路由专家总参数 32.2B，单 Token 仅激活 1.01B（3.125%）。</text>
+    <text x="32" y="530" class="note-text">• 零冗余分工：共享专家兜底通用语言规律，路由专家专注编程/数学/视觉推理。</text>
+    <text x="32" y="548" class="note-text">• 量化友好：仅需量化 256 路由专家为 NVFP4/FP8，共享专家与注意力保 BF16。</text>
+  </g>
+</svg>

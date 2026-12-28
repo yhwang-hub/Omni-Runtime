@@ -217,3 +217,7 @@ cd ~/workspace/Omni-Runtime
 在完成上述基础闭环后，我们进一步以 `qwen4-35b-A3B-nvfp4`（15 项基准 + 20K 性能阶梯 + 32K NIAH + 随机采样实战）为样本，推进了第二轮深度推理优化，系统定位并解决了 **10 个核心推理问题**（涵盖常驻 512-token Prefill CUDA Graph、DFlash2 滑窗裁剪、QSA Stage-1/Stage-2 向量化并行、自适应投机防负加速、连续 `recurrent_state_arena`、Vision 延迟捕获、`MoeBuildGroupMeta` 64 专家越界与 `KernelWorkspaceArena` 跨 Graph 悬空指针修复、黄金基准三方 KLD 决策、全 GPU `MaskedTopPSample` 标准投机拒绝采样与跨 Block PRNG 竞态消除、以及 `cmmmu`/`mm_star` 评估诊断），使 15 项基准总分从 `89.05%` 跃升至 **`89.88%`**、平均输出吞吐从 `47.03` 提升至 **`65.41 tok/s`（+39.1%）**、20K TTFT 从 `32.03s` 降至 **`25.76s`（-19.6%）**、20K Decode 从 `55.8` 提升至 **`73.4 tok/s`（+31.5%）**、`Temperature=0.6` 随机采样从 `46.5` 跃升至 **`105–125 tok/s`**，并将全部同源修复同步覆盖 `qwen4-35b-A3B-fp8`。
 
 完整的问题剖析、代码根因、底层原理与前后量化对比详述见 [qwen4_35b_a3b_nvfp4.md 第七章](./qwen4_35b_a3b_nvfp4.md#七评估驱动的全链路深度推理优化与问题复盘长上下文--投机解码--gpu-采样--cuda-graph-治理)。
+
+> **同系列实战案例**：
+> - `qwen3.8-27b-nvfp4`（27B Dense 48L GDN + 16L GQA + DSpine）的两轮评估驱动全链路优化复盘请参阅 [qwen3_8_nvfp4.md](./qwen3_8_nvfp4.md)；
+> - `qwen3.8-27b-fp8`（Split-K GQA 接入、在线 SoA `Q8_0` `lm_head`、64 层 `Fp8GemmLinear` FFN 单核融合、144 次量化去重、`128×64` FP8 Tensor GEMM 调优与首条请求冷启动预热）全链路优化复盘请参阅 [qwen3_8_fp8.md](./qwen3_8_fp8.md)。
