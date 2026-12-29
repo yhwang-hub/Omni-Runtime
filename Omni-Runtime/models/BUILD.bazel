@@ -23,6 +23,7 @@ cc_library(
     deps = [
         ":registry",
         "//Omni-Runtime/models/alpamayo:alpamayo",
+        "//Omni-Runtime/models/pi05:pi05",
         "//Omni-Runtime/models/qwen3_vl:qwen3_vl",
         "//Omni-Runtime/models/qwen3_5:qwen3_5",
         "//Omni-Runtime/models/qwen4:qwen4",

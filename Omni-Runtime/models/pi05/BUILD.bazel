@@ -1,0 +1,40 @@
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "graphs",
+    srcs = glob(["graphs/**/*.yaml"]),
+)
+
+cc_library(
+    name = "pi05",
+    srcs = [
+        "executor.cc",
+        "graph_binding.cc",
+        "model.cc",
+        "processor.cc",
+        "weight_schema.cc",
+    ],
+    hdrs = [
+        "config_define.h",
+        "executor.h",
+        "model.h",
+        "processor.h",
+        "weight_schema.h",
+    ],
+    copts = ["-std=c++20"],
+    data = [":graphs"],
+    deps = [
+        "//Omni-Runtime/backend:backend",
+        "//Omni-Runtime/gguf_serializer:gguf_serializer",
+        "//Omni-Runtime/inference:executor",
+        "//Omni-Runtime/inference:inference",
+        "//Omni-Runtime/inference:operator_graph",
+        "//Omni-Runtime/inference:weight_loader",
+        "//Omni-Runtime/inference/common/image_preprocessor:image_preprocessor",
+        "//Omni-Runtime/inference/common/inference_config:inference_config",
+        "//Omni-Runtime/inference/common/inference_define:inference_define",
+        "//Omni-Runtime/memory:memory",
+        "//Omni-Runtime/models:model",
+        "//Omni-Runtime/utils:utils",
+    ],
+)

@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import vla_eval
+from embodied_sim import EmbodiedSimManager
 from vla_studio import VlaStudioManager
 from eval_service import EvalManager, render_markdown_report
 from server_services import (
@@ -101,6 +102,7 @@ MODEL_CONFIGS: Dict[str, str] = {
     "qwen4-35b-A3B-nvfp4": "Omni-Runtime/inference/conf/qwen4-35b-A3B-nvfp4.conf",
     "qwen4-35b-A3B-fp8": "Omni-Runtime/inference/conf/qwen4-35b-A3B-fp8.conf",
     "alpamayo2-edge": "Omni-Runtime/inference/conf/alpamayo2_edge.conf",
+    "pi05-libero": "Omni-Runtime/inference/conf/pi05-libero.conf",
 }
 
 CONTEXT_TIERS: Dict[str, Dict[str, Any]] = {
@@ -148,7 +150,8 @@ class OmniDaemonClient:
 
     @property
     def max_context_tokens(self) -> int:
-        if self._model_alias.strip().lower().startswith("alpamayo"):
+        alias = self._model_alias.strip().lower()
+        if alias.startswith("alpamayo") or alias.startswith("pi05"):
             conf_kv = parse_conf_file(Path(self._config_path))
             return max(1024, int(conf_kv.get("max_context_tokens", "8192")))
         return int(CONTEXT_TIERS[self._context_tier]["tokens"])
@@ -347,10 +350,36 @@ class OmniDaemonClient:
                 while True:
                     event = q.get()
                     yield event
-                    if event.get("type") in ("done", "eval_done", "trajectory_done", "error"):
+                    if event.get("type") in ("done", "eval_done", "trajectory_done", "action_done", "error"):
                         break
             finally:
                 self._queues.pop(req_id, None)
+
+    def predict_action(
+        self,
+        prompt: str,
+        cameras: List[Dict[str, Any]],
+        state: List[float],
+        num_inference_steps: int = 10,
+        seed: int = 42,
+    ) -> Dict[str, Any]:
+        req_id = f"pi05-{uuid.uuid4().hex[:10]}"
+        cmd = {
+            "type": "predict_action",
+            "id": req_id,
+            "prompt": prompt,
+            "cameras": cameras,
+            "state": state,
+            "num_inference_steps": int(num_inference_steps),
+            "seed": int(seed),
+        }
+        done_ev: Dict[str, Any] = {}
+        for ev in self.generate(req_id, cmd):
+            if ev.get("type") == "action_done":
+                done_ev = ev
+            elif ev.get("type") == "error":
+                raise RuntimeError(ev.get("message", "Pi0.5 action prediction failed"))
+        return done_ev
 
     def stop(self) -> None:
         if self._proc is None:
@@ -420,6 +449,7 @@ def make_handler(
     tools: ToolManager,
     eval_manager: EvalManager,
     vla_studio: VlaStudioManager,
+    embodied_sim: EmbodiedSimManager,
     default_speculative: bool = True,
     default_prefix_cache: bool = True,
     ephemeral_images: bool = False,
@@ -653,6 +683,29 @@ def make_handler(
                 refresh = str((qs.get("refresh") or ["0"])[0]).lower() in ("1", "true", "yes")
                 self._send_json(200, vla_studio.query_catalog(page=page, page_size=page_size, query_str=q, force_refresh=refresh))
                 return
+            if path == "/v1/embodied/catalog":
+                self._send_json(200, embodied_sim.get_catalog())
+                return
+            if path == "/v1/embodied/jobs":
+                self._send_json(200, {"jobs": embodied_sim.list_jobs()})
+                return
+            if path.startswith("/v1/embodied/jobs/"):
+                job_id = path[len("/v1/embodied/jobs/") :]
+                job = embodied_sim.get_job(job_id)
+                if job is None:
+                    self._send_json(404, {"error": {"message": "Embodied sim job not found"}})
+                    return
+                self._send_json(200, {"job": job})
+                return
+            if path.startswith("/v1/embodied/media/"):
+                fname = path[len("/v1/embodied/media/") :]
+                mfile = embodied_sim.resolve_media(fname)
+                if mfile is None:
+                    self._send_json(404, {"error": {"message": "Embodied media not found"}})
+                    return
+                ctype = "video/mp4" if mfile.suffix == ".mp4" else "image/jpeg"
+                self._send_file(mfile, content_type=ctype)
+                return
             if path == "/v1/vla/studio/jobs":
                 self._send_json(200, {"jobs": vla_studio.list_jobs(), "active_job_id": vla_studio.active_job_id})
                 return
@@ -863,6 +916,34 @@ def make_handler(
                             done_ev = ev
                         elif ev.get("type") == "error":
                             raise RuntimeError(ev.get("message", "trajectory prediction failed"))
+                    self._send_json(200, done_ev)
+                except Exception as exc:
+                    self._send_json(400, {"error": {"message": str(exc)}})
+                return
+
+            if path == "/v1/embodied/jobs":
+                try:
+                    job = embodied_sim.start_job(body)
+                    self._send_json(200, {"job": job})
+                except Exception as exc:
+                    self._send_json(400, {"error": {"message": str(exc)}})
+                return
+
+            if path.startswith("/v1/embodied/jobs/") and path.endswith("/cancel"):
+                job_id = path[len("/v1/embodied/jobs/") : -len("/cancel")]
+                ok = embodied_sim.cancel_job(job_id)
+                self._send_json(200, {"cancelled": ok, "id": job_id})
+                return
+
+            if path == "/v1/embodied/predict_action":
+                try:
+                    done_ev = daemon.predict_action(
+                        prompt=str(body.get("prompt", "")),
+                        cameras=list(body.get("cameras") or []),
+                        state=list(body.get("state") or []),
+                        num_inference_steps=int(body.get("num_inference_steps", 10)),
+                        seed=int(body.get("seed", 42)),
+                    )
                     self._send_json(200, done_ev)
                 except Exception as exc:
                     self._send_json(400, {"error": {"message": str(exc)}})
@@ -1474,6 +1555,7 @@ def main() -> None:
         eval_manager._vla_store,
         is_other_busy=lambda: bool(eval_manager.get_presets().get("active_run_id")),
     )
+    embodied_sim = EmbodiedSimManager(daemon)
     print(f"[omni-server] Loading model from {args.config} ...", flush=True)
     daemon.start()
     print(f"[omni-server] Model ready: {daemon.model_info}", flush=True)
@@ -1489,6 +1571,7 @@ def main() -> None:
             tools,
             eval_manager,
             vla_studio,
+            embodied_sim,
             default_speculative=not args.disable_speculative,
             default_prefix_cache=not args.disable_prefix_cache,
             ephemeral_images=args.ephemeral_images,

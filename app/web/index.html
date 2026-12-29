@@ -17,6 +17,7 @@
     <button class="rail-btn" data-view="tools" title="工具与 MCP (Ctrl+5)">🛠<span class="lbl">工具</span></button>
     <button class="rail-btn" data-view="eval" title="模型评估 (Ctrl+6)">🎯<span class="lbl">评估</span></button>
     <button class="rail-btn" data-view="vla" title="智驾滚动规划与长视频 (Ctrl+7)">🚗<span class="lbl">智驾</span></button>
+    <button class="rail-btn" data-view="embodied" title="具身智能 Pi0.5 闭环仿真 (Ctrl+8)">🤖<span class="lbl">具身</span></button>
     <div class="rail-spacer"></div>
     <button class="rail-btn" id="cmdPaletteBtn" title="命令面板 (Ctrl+K)">⌘<span class="lbl">命令</span></button>
     <button class="rail-btn" id="themeToggleBtn" title="切换深浅主题">🌓<span class="lbl">主题</span></button>
@@ -597,6 +598,93 @@
         </div>
       </div>
     </section>
+
+    <!-- VIEW 8: EMBODIED VLA CLOSED-LOOP SIMULATION (Pi0.5-LIBERO) -->
+    <section class="view-pane" id="view-embodied">
+      <div class="page-scroll">
+        <div class="page-inner">
+          <div class="page-title">
+            <div>
+              <h2>🤖 具身智能 — Pi0.5-LIBERO 物理闭环仿真工作台</h2>
+              <div class="card-sub" style="margin-top:4px;">基于 MuJoCo EGL 双视角实时渲染（agentview + eye_in_hand）与 Omni-Runtime 原生 CUDA Graph 10-step Flow-Matching Action Expert 闭环控制</div>
+            </div>
+            <span class="badge" id="embSimEnvBadge">检测仿真环境...</span>
+          </div>
+
+          <div class="card" id="embModelGuard" style="display:none;align-items:center;justify-content:space-between;gap:12px;border-color:var(--accent);margin-bottom:14px;">
+            <div>
+              <strong>当前活跃模型不是 Pi0.5 具身 VLA 模型</strong>
+              <div class="card-sub">请先热切换至 <code>pi05-libero</code> 后运行物理闭环仿真（不影响其他模型对话与评估）。</div>
+            </div>
+            <button type="button" class="primary" id="embSwitchPi05Btn">⚡ 一键切换至 pi05-libero</button>
+          </div>
+
+          <div class="card" style="margin-bottom:14px;">
+            <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:space-between;">
+              <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+                <label class="eval-num">运行模式
+                  <select id="embModeSelect" class="model-select" style="min-width:190px;">
+                    <option value="single_rollout" selected>单任务实时闭环演练</option>
+                    <option value="suite_eval">单套组 10 任务全量评测</option>
+                    <option value="batch_eval">全 4 套组批量闭环跑分 (12 题)</option>
+                  </select>
+                </label>
+                <label class="eval-num" id="embSuiteWrap">官方套组
+                  <select id="embSuiteSelect" class="model-select" style="min-width:155px;"></select>
+                </label>
+                <label class="eval-num" id="embTaskWrap">仿真任务
+                  <select id="embTaskSelect" class="model-select" style="min-width:290px;max-width:460px;"></select>
+                </label>
+                <label class="eval-num">初始布局 # <input type="number" id="embInitIdx" value="0" min="0" max="49" style="width:54px;" title="官方 LIBERO 50 组初始布局索引 (0..49)" /></label>
+                <label class="eval-num">最大步数 <input type="number" id="embMaxSteps" value="220" min="20" max="600" step="20" style="width:66px;" /></label>
+                <label class="eval-num">重规划步长 <input type="number" id="embReplanSteps" value="5" min="1" max="50" style="width:54px;" title="OpenPI 官方推荐 replan=5" /></label>
+                <label class="eval-num">扩散步数 <input type="number" id="embDiffSteps" value="10" min="1" max="50" style="width:54px;" /></label>
+                <label class="eval-num">Seed <input type="number" id="embSeed" value="42" min="0" max="99999" style="width:64px;" /></label>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;">
+                <button type="button" class="primary" id="embStartBtn">▶ 启动闭环仿真</button>
+                <button type="button" class="ghost" id="embCancelBtn" style="display:none;color:var(--danger);">⏹ 停止仿真</button>
+              </div>
+            </div>
+            <div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <span class="card-sub">语言指令（留空使用官方 BDDL 默认指令）：</span>
+              <input type="text" id="embPromptOverride" placeholder="留空自动使用所选官方 LIBERO 任务指令，或在此输入自定义语言指令..." style="flex:1;min-width:280px;" />
+            </div>
+          </div>
+
+          <div class="card" id="embProgressCard" style="display:none;margin-bottom:14px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+              <div>
+                <strong id="embProgStage">执行中...</strong>
+                <span class="card-sub" id="embProgMsg" style="margin-left:8px;"></span>
+              </div>
+              <span class="badge" id="embProgPct">0%</span>
+            </div>
+            <div class="eval-prog-track"><div class="eval-prog-fill" id="embProgFill"></div></div>
+            <div style="display:grid;grid-template-columns:1.35fr 0.65fr;gap:12px;margin-top:10px;align-items:start;">
+              <img id="embLivePreview" alt="Live MuJoCo Pi0.5 simulation" style="width:100%;border-radius:8px;border:1px solid var(--border);background:#090d16;display:none;" />
+              <pre class="eval-log-box" id="embLogBox" style="margin:0;height:240px;"></pre>
+            </div>
+          </div>
+
+          <div id="embResultWrap" style="display:none;flex-direction:column;gap:14px;">
+            <div class="card-grid" id="embKpiCards"></div>
+            <div class="card" id="embVideoCard" style="display:none;"></div>
+            <div class="card" id="embEpisodesCard" style="display:none;"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-label">历史具身闭环仿真与批测记录</div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead><tr><th>时间 / ID</th><th>模式</th><th>任务数</th><th>状态</th><th>核心指标</th><th>耗时</th><th>操作</th></tr></thead>
+                <tbody id="embHistoryBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
 
   <!-- VLA Interactive Trajectory Replay Modal -->
@@ -646,6 +734,7 @@
   <script src="/markdown.js"></script>
   <script src="/eval.js"></script>
   <script src="/vla_studio.js"></script>
+  <script src="/embodied_sim.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

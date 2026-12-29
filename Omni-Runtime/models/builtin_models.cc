@@ -1,6 +1,7 @@
 #include "Omni-Runtime/models/registry.h"
 
 #include "Omni-Runtime/models/alpamayo/model.h"
+#include "Omni-Runtime/models/pi05/model.h"
 #include "Omni-Runtime/models/qwen3_5/model.h"
 #include "Omni-Runtime/models/qwen3_vl/model.h"
 #include "Omni-Runtime/models/qwen4/model.h"
@@ -19,6 +20,7 @@ bool RegisterBuiltinModels(ModelRegistry *const registry) {
   const ModelRegistry::Factory alpamayo = []() {
     return std::make_unique<alpamayo::AlpamayoModel>();
   };
+  const ModelRegistry::Factory pi05 = []() { return std::make_unique<pi05::Pi05Model>(); };
   OMNI_RETURN_VAL_IF(!registry->Register("qwen3_vl", qwen_vl_factory) ||
                          !registry->Register("qwen3vl", qwen_vl_factory) ||
                          !registry->Register("qwen3_8_nvfp4", qwen35) ||
@@ -36,7 +38,16 @@ bool RegisterBuiltinModels(ModelRegistry *const registry) {
                          !registry->Register("alpamayo2_super", alpamayo) ||
                          !registry->Register("alpamayo2-super", alpamayo) ||
                          !registry->Register("alpamayo1_5", alpamayo) ||
-                         !registry->Register("alpamayo-1.5-10b", alpamayo),
+                         !registry->Register("alpamayo-1.5-10b", alpamayo) ||
+                         !registry->Register("pi05", pi05) ||
+                         !registry->Register("pi05-libero", pi05) ||
+                         !registry->Register("pi05_libero", pi05) ||
+                         !registry->Register("pi05_base", pi05) ||
+                         !registry->Register("pi05-base", pi05) ||
+                         !registry->Register("pi05_droid", pi05) ||
+                         !registry->Register("pi05-droid", pi05) ||
+                         !registry->Register("pi05_aloha", pi05) ||
+                         !registry->Register("pi05-aloha", pi05),
                      false);
   return true;
 }

@@ -1,4 +1,5 @@
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -16,6 +17,8 @@
 #include "Omni-Runtime/inference/engine/inference_engine.h"
 #include "Omni-Runtime/models/alpamayo/config_define.h"
 #include "Omni-Runtime/models/alpamayo/executor.h"
+#include "Omni-Runtime/models/pi05/config_define.h"
+#include "Omni-Runtime/models/pi05/executor.h"
 #include "Omni-Runtime/utils/utils.h"
 
 namespace omni_runtime {
@@ -223,7 +226,11 @@ public:
       ++pos_;
     }
     OMNI_RETURN_VAL_IF(pos_ == start, false);
-    *out = std::stof(source_.substr(start, pos_ - start));
+    const std::string token = source_.substr(start, pos_ - start);
+    char *end = nullptr;
+    const double parsed = std::strtod(token.c_str(), &end);
+    OMNI_RETURN_VAL_IF(end == token.c_str() || !std::isfinite(parsed), false);
+    *out = static_cast<float>(parsed);
     return true;
   }
 
@@ -298,8 +305,37 @@ struct DaemonCommand final {
   inference::GenerationRequest request;
   inference::LogitsCorpusEvalConfig eval_config;
   inference::alpamayo::AlpamayoTrajectoryRequest trajectory_request;
+  inference::pi05::Pi05ActionRequest action_request;
   int32_t trajectory_num_samples = 1;
 };
+
+bool ParsePi05CameraObject(MiniJsonParser *const parser,
+                           inference::pi05::Pi05CameraInput *const camera) {
+  OMNI_RETURN_VAL_IF(parser == nullptr || camera == nullptr || !parser->Consume('{'), false);
+  char ch = '\0';
+  if (parser->Peek(&ch) && ch == '}') {
+    return parser->Consume('}');
+  }
+  while (true) {
+    std::string key;
+    OMNI_RETURN_VAL_IF(!parser->ParseString(&key) || !parser->Consume(':'), false);
+    if (key == "name") {
+      OMNI_RETURN_VAL_IF(!parser->ParseString(&camera->name), false);
+    } else if (key == "path" || key == "image_path") {
+      OMNI_RETURN_VAL_IF(!parser->ParseString(&camera->image_path), false);
+    } else if (key == "is_active") {
+      OMNI_RETURN_VAL_IF(!parser->ParseBool(&camera->is_active), false);
+    } else {
+      OMNI_RETURN_VAL_IF(!parser->SkipValue(), false);
+    }
+    OMNI_RETURN_VAL_IF(!parser->Peek(&ch), false);
+    if (ch == ',') {
+      OMNI_RETURN_VAL_IF(!parser->Consume(','), false);
+      continue;
+    }
+    return parser->Consume('}');
+  }
+}
 
 bool ParseFloatArray(MiniJsonParser *const parser, std::vector<float> *const out) {
   OMNI_RETURN_VAL_IF(parser == nullptr || out == nullptr || !parser->Consume('['), false);
@@ -553,6 +589,31 @@ bool ParseCommandLine(const std::string &line, DaemonCommand *const command) {
           break;
         }
       }
+    } else if (key == "cameras") {
+      OMNI_RETURN_VAL_IF(!parser.Consume('['), false);
+      if (!parser.Peek(&ch)) {
+        return false;
+      }
+      if (ch == ']') {
+        OMNI_RETURN_VAL_IF(!parser.Consume(']'), false);
+      } else {
+        while (true) {
+          inference::pi05::Pi05CameraInput camera;
+          OMNI_RETURN_VAL_IF(!ParsePi05CameraObject(&parser, &camera), false);
+          command->action_request.cameras.push_back(std::move(camera));
+          OMNI_RETURN_VAL_IF(!parser.Peek(&ch), false);
+          if (ch == ',') {
+            OMNI_RETURN_VAL_IF(!parser.Consume(','), false);
+            continue;
+          }
+          OMNI_RETURN_VAL_IF(!parser.Consume(']'), false);
+          break;
+        }
+      }
+    } else if (key == "state") {
+      OMNI_RETURN_VAL_IF(!ParseFloatArray(&parser, &command->action_request.state), false);
+    } else if (key == "num_inference_steps") {
+      OMNI_RETURN_VAL_IF(!parser.ParseInt32(&command->action_request.num_inference_steps), false);
     } else if (key == "stop_sequences") {
       OMNI_RETURN_VAL_IF(!parser.Consume('['), false);
       if (!parser.Peek(&ch)) {
@@ -622,6 +683,8 @@ public:
         ProcessEvalLogits(&command);
       } else if (command.type == "predict_trajectory") {
         ProcessPredictTrajectory(&command);
+      } else if (command.type == "predict_action") {
+        ProcessPredictAction(&command);
       } else {
         ProcessGenerate(&command);
       }
@@ -661,7 +724,7 @@ private:
         break;
       }
       if (command.type == "generate" || command.type == "eval_logits" ||
-          command.type == "predict_trajectory") {
+          command.type == "predict_trajectory" || command.type == "predict_action") {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         queue_.push_back(std::move(command));
         queue_cv_.notify_one();
@@ -741,6 +804,61 @@ private:
         oss << item.sampled_actions[a];
       }
       oss << "]}";
+    }
+    oss << "]}";
+    EmitLine(oss.str());
+  }
+
+  void ProcessPredictAction(DaemonCommand *const command) {
+    if (command == nullptr) {
+      return;
+    }
+    const std::string request_id = command->id;
+    auto *const pi05_exec = dynamic_cast<inference::pi05::Pi05Executor *>(engine_.executor());
+    if (pi05_exec == nullptr) {
+      EmitLine("{\"type\":\"error\",\"id\":\"" + EscapeJson(request_id) +
+               "\",\"message\":\"active model is not a Pi0.5 VLA model\"}");
+      return;
+    }
+    inference::pi05::Pi05ActionRequest req = std::move(command->action_request);
+    if (req.prompt.empty()) {
+      req.prompt = command->request.prompt;
+    }
+    req.seed = command->request.seed;
+    if (req.num_inference_steps <= 0 && command->trajectory_request.diffusion_steps > 0) {
+      req.num_inference_steps = command->trajectory_request.diffusion_steps;
+    }
+    inference::pi05::Pi05ActionResult res;
+    if (!pi05_exec->PredictAction(req, &res)) {
+      EmitLine("{\"type\":\"error\",\"id\":\"" + EscapeJson(request_id) + "\",\"message\":\"" +
+               EscapeJson(pi05_exec->error_message()) + "\"}");
+      return;
+    }
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(5) << "{\"type\":\"action_done\",\"id\":\""
+        << EscapeJson(request_id) << "\",\"action_horizon\":" << res.action_horizon
+        << ",\"action_dim\":" << res.action_dim
+        << ",\"action_effective_dim\":" << res.action_effective_dim
+        << ",\"active_camera_count\":" << res.active_camera_count
+        << ",\"prefix_token_count\":" << res.prefix_token_count << std::setprecision(3)
+        << ",\"vision_time_ms\":" << res.vision_time_ms
+        << ",\"prefill_time_ms\":" << res.prefill_time_ms
+        << ",\"expert_time_ms\":" << res.expert_time_ms
+        << ",\"total_time_ms\":" << res.total_time_ms << std::setprecision(5) << ",\"actions\":[";
+    for (int32_t t = 0; t < res.action_horizon; ++t) {
+      if (t > 0) {
+        oss << ",";
+      }
+      oss << "[";
+      const size_t row_base =
+          static_cast<size_t>(t) * static_cast<size_t>(res.action_effective_dim);
+      for (int32_t d = 0; d < res.action_effective_dim; ++d) {
+        if (d > 0) {
+          oss << ",";
+        }
+        oss << res.actions[row_base + static_cast<size_t>(d)];
+      }
+      oss << "]";
     }
     oss << "]}";
     EmitLine(oss.str());

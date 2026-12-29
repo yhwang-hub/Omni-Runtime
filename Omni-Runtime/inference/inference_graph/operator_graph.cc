@@ -36,6 +36,7 @@ const std::unordered_map<std::string, backend::ComputeOperation> &Operations() {
       {"NormalizeRopeCache", backend::NormalizeRopeCache{}},
       {"Add", backend::Add{}},
       {"SwiGLU", backend::SwiGLU{}},
+      {"GeGLU", backend::GeGLU{}},
       {"Argmax", backend::Argmax{}},
       {"AdvanceSequence", backend::AdvanceSequence{}},
       {"ImagePatchPreprocess", backend::ImagePatchPreprocess{}},

@@ -154,6 +154,30 @@ cc_test(
 )
 
 cc_test(
+    name = "pi05_libero_test",
+    srcs = [
+        "pi05_libero_test.cc",
+        "trajectory_video_writer.h",
+    ],
+    copts = ["-std=c++20"],
+    deps = [
+        "//Omni-Runtime/inference:engine",
+        "//Omni-Runtime/models/alpamayo:alpamayo",
+        "//Omni-Runtime/models/pi05:pi05",
+        "@googletest//:gtest_main",
+        "@qwen_fp8_blas//:cublas",
+    ],
+    data = [
+        "//Omni-Runtime/inference/conf:pi05-libero.conf",
+        "//Omni-Runtime/models/pi05:graphs",
+        "//Omni-Runtime/kernels:kernel_sources",
+        "//model/pi05-libero:models",
+    ],
+    tags = ["exclusive", "model_inference"],
+    timeout = "long",
+)
+
+cc_test(
     name = "multi_turn_inference_test",
     srcs = ["multi_turn_inference_test.cc"],
     copts = ["-std=c++20"],

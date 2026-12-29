@@ -5,6 +5,7 @@
 #include "Omni-Runtime/kernels/ops/elementwise/flow_step_kernel/flow_step_opencl_runtime.h"
 #include "Omni-Runtime/kernels/ops/elementwise/fourier_action_embed_kernel/fourier_action_embed_opencl_runtime.h"
 #include "Omni-Runtime/kernels/ops/elementwise/gated_add_kernel/gated_add_opencl_runtime.h"
+#include "Omni-Runtime/kernels/ops/elementwise/geglu_kernel/geglu_opencl_runtime.h"
 #include "Omni-Runtime/kernels/ops/elementwise/masked_top_p_sample_kernel/masked_top_p_sample_opencl_runtime.h"
 #include "Omni-Runtime/kernels/ops/elementwise/relu2_kernel/relu2_opencl_runtime.h"
 #include "Omni-Runtime/kernels/ops/elementwise/swiglu_kernel/swiglu_opencl_runtime.h"
@@ -29,6 +30,7 @@ bool RegisterOpenCLMiscOps() {
          RegisterTypedOpenCLOp<backend::FourierActionEmbed>("FourierActionEmbed",
                                                             OpFamily::kElementwise) &&
          RegisterTypedOpenCLOp<backend::GatedAdd>("GatedAdd", OpFamily::kElementwise) &&
+         RegisterTypedOpenCLOp<backend::GeGLU>("GeGLU", OpFamily::kElementwise) &&
          RegisterTypedOpenCLOp<backend::MaskedTopPSample>("MaskedTopPSample",
                                                           OpFamily::kElementwise) &&
          RegisterTypedOpenCLOp<backend::Relu2>("Relu2", OpFamily::kElementwise) &&
