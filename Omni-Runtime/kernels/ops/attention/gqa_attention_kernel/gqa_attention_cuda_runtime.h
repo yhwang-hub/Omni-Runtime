@@ -342,9 +342,8 @@ template <typename T> struct CudaOperator<T, backend::Attention> final {
                                   : LaunchHalf<256, 32, 0>(parameters);
     }
     if constexpr (std::is_same_v<T, backend::BFloat16>) {
-      if (args.is_causal && args.head_dim == 256 && args.query_token_count > 8 &&
-          CudaKernelRuntime::HasSm120() &&
-          (args.cache_position.IsValid() || args.key_value_head_count >= 4)) {
+      if (args.head_dim == 256 && args.query_token_count > 8 && CudaKernelRuntime::HasSm120() &&
+          (!args.is_causal || args.cache_position.IsValid() || args.key_value_head_count >= 4)) {
         constexpr int32_t kDimensions = 256;
         constexpr int32_t kKeys = 32;
         constexpr int32_t kStages = 2;
@@ -356,7 +355,8 @@ template <typename T> struct CudaOperator<T, backend::Attention> final {
                 "kernels/ops/attention/flash_attention_v4_kernel/flash_attention_v4_kernel.cuh",
                 "omni_runtime::kernels::flash_attention_v4_kernel::BlackwellAttentionImpl"),
             {.grid_dim = {(static_cast<uint32_t>(args.query_token_count) + 63U) / 64U,
-                          static_cast<uint32_t>(args.query_head_count), 1U},
+                          static_cast<uint32_t>(args.query_head_count),
+                          static_cast<uint32_t>(batch_count)},
              .block_dim = {128U, 1U, 1U},
              .shared_memory_bytes = kSharedBytes},
             static_cast<const T *>(parameters.query),
@@ -367,8 +367,8 @@ template <typename T> struct CudaOperator<T, backend::Attention> final {
             static_cast<T *>(parameters.output));
       }
       const bool is_vision =
-          !args.is_causal && !args.cache_position.IsValid() && args.head_dim == 72 &&
-          args.query_head_count == args.key_value_head_count &&
+          batch_count == 1 && !args.is_causal && !args.cache_position.IsValid() &&
+          args.head_dim == 72 && args.query_head_count == args.key_value_head_count &&
           args.query_token_count == args.cached_token_count && args.query_token_count % 128 == 0 &&
           (!kernel::jit::JitRuntime::HasSm120() || args.query_token_count <= 512);
       const bool is_language = args.is_causal && args.head_dim == 256;

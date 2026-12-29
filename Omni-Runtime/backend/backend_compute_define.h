@@ -32,6 +32,13 @@ struct Relu2 final {
   DeviceView output;
 };
 
+struct GeGLU final {
+  DeviceView gate;
+  DeviceView up;
+  uint64_t element_count;
+  DeviceView output;
+};
+
 struct FourierActionEmbed final {
   DeviceView action;
   float timestep;
@@ -869,7 +876,8 @@ struct MaskedTopPSample final {
 
 using ComputeOperation =
     std::variant<Embedding, RmsNorm, LayerNorm, MultiAxisRope, StoreKvCache, Attention, Add, SwiGLU,
-                 Argmax, ImagePatchPreprocess, PairedPatchEmbedding, GridPositionEmbedding, Bias,
+                 GeGLU, Argmax, ImagePatchPreprocess, PairedPatchEmbedding, GridPositionEmbedding,
+                 Bias,
                  BiasResidual, GeluBias, GridQkvRope, Linear, AdvanceSequence, ResidualRmsNorm,
                  NormalizeRopeCache, AdaRmsNorm, FlowStep, GatedAdd, SplitGatedQuery, FusedFfn,
                  MultiHeadAttention, PatchEmbedding, PatchMerge, ParallelLinear, QuantizedLinear,

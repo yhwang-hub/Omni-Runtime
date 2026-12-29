@@ -823,6 +823,9 @@
       if (state.view === "vla" && window.OmniVlaStudio && window.OmniVlaStudio.onModelSwitched) {
         window.OmniVlaStudio.onModelSwitched(target);
       }
+      if (state.view === "embodied" && window.OmniEmbodiedSim && window.OmniEmbodiedSim.onModelSwitched) {
+        window.OmniEmbodiedSim.onModelSwitched(target);
+      }
     } catch (err) {
       toast("切换模型失败: " + err.message, "err");
       $("modelSelect").value = state.model;
@@ -1060,12 +1063,17 @@
       window.OmniEval.onEnter();
     } else if (view === "vla" && window.OmniVlaStudio) {
       window.OmniVlaStudio.onEnter();
+    } else if (view === "embodied" && window.OmniEmbodiedSim) {
+      window.OmniEmbodiedSim.onEnter();
     }
     if (view !== "eval" && window.OmniEval) {
       window.OmniEval.onLeave();
     }
     if (view !== "vla" && window.OmniVlaStudio) {
       window.OmniVlaStudio.onLeave();
+    }
+    if (view !== "embodied" && window.OmniEmbodiedSim) {
+      window.OmniEmbodiedSim.onLeave();
     }
   }
 
@@ -1079,6 +1087,7 @@
     { label: "切换至：工具与 MCP", kbd: "Ctrl+5", run: () => switchView("tools") },
     { label: "切换至：模型效果评估", kbd: "Ctrl+6", run: () => switchView("eval") },
     { label: "切换至：智驾滚动规划与长视频", kbd: "Ctrl+7", run: () => switchView("vla") },
+    { label: "切换至：具身智能 Pi0.5 闭环仿真", kbd: "Ctrl+8", run: () => switchView("embodied") },
     { label: "切换最大 Token 档位：低 100K", kbd: "100K", run: () => switchContextTier("low") },
     { label: "切换最大 Token 档位：中 200K", kbd: "200K", run: () => switchContextTier("medium") },
     { label: "切换最大 Token 档位：高 1M", kbd: "1M", run: () => switchContextTier("high") },
@@ -1304,9 +1313,9 @@
         $("paletteModal").classList.contains("open") ? closePalette() : openPalette();
       } else if (e.key === "Escape") {
         closePalette();
-      } else if ((e.ctrlKey || e.metaKey) && ["1", "2", "3", "4", "5", "6"].includes(e.key)) {
+      } else if ((e.ctrlKey || e.metaKey) && ["1", "2", "3", "4", "5", "6", "7", "8"].includes(e.key)) {
         e.preventDefault();
-        const map = { "1": "chat", "2": "monitor", "3": "models", "4": "serving", "5": "tools", "6": "eval", "7": "vla" };
+        const map = { "1": "chat", "2": "monitor", "3": "models", "4": "serving", "5": "tools", "6": "eval", "7": "vla", "8": "embodied" };
         switchView(map[e.key]);
       }
     });

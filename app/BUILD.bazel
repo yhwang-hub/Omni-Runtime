@@ -9,6 +9,7 @@ cc_binary(
         "//Omni-Runtime/inference:engine",
         "//Omni-Runtime/inference/common/logits_eval:logits_eval_runner",
         "//Omni-Runtime/models/alpamayo:alpamayo",
+        "//Omni-Runtime/models/pi05:pi05",
         "//Omni-Runtime/utils:utils",
     ],
     data = [
@@ -18,7 +19,9 @@ cc_binary(
         "//Omni-Runtime/inference/conf:qwen4-35b-A3B-nvfp4.conf",
         "//Omni-Runtime/inference/conf:qwen4-35b-A3B-fp8.conf",
         "//Omni-Runtime/inference/conf:alpamayo2_edge.conf",
+        "//Omni-Runtime/inference/conf:pi05-libero.conf",
         "//Omni-Runtime/models/alpamayo:graphs",
+        "//Omni-Runtime/models/pi05:graphs",
         "//Omni-Runtime/models/qwen3_vl:graphs",
         "//Omni-Runtime/models/qwen3_5:graphs",
         "//Omni-Runtime/models/qwen4:graphs",

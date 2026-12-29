@@ -5,6 +5,7 @@
 #include "Omni-Runtime/kernels/ops/elementwise/flow_step_kernel/flow_step_cuda_runtime.h"
 #include "Omni-Runtime/kernels/ops/elementwise/fourier_action_embed_kernel/fourier_action_embed_cuda_runtime.h"
 #include "Omni-Runtime/kernels/ops/elementwise/gated_add_kernel/gated_add_cuda_runtime.h"
+#include "Omni-Runtime/kernels/ops/elementwise/geglu_kernel/geglu_cuda_runtime.h"
 #include "Omni-Runtime/kernels/ops/elementwise/masked_top_p_sample_kernel/masked_top_p_sample_cuda_runtime.h"
 #include "Omni-Runtime/kernels/ops/elementwise/relu2_kernel/relu2_cuda_runtime.h"
 #include "Omni-Runtime/kernels/ops/elementwise/swiglu_kernel/swiglu_cuda_runtime.h"
@@ -29,6 +30,7 @@ bool RegisterCudaMiscOps() {
          RegisterTypedCudaOp<backend::FourierActionEmbed>("FourierActionEmbed",
                                                           OpFamily::kElementwise) &&
          RegisterTypedCudaOp<backend::GatedAdd>("GatedAdd", OpFamily::kElementwise) &&
+         RegisterTypedCudaOp<backend::GeGLU>("GeGLU", OpFamily::kElementwise) &&
          RegisterTypedCudaOp<backend::MaskedTopPSample>("MaskedTopPSample",
                                                         OpFamily::kElementwise) &&
          RegisterTypedCudaOp<backend::Relu2>("Relu2", OpFamily::kElementwise) &&
