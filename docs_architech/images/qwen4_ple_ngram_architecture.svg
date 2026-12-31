@@ -1,0 +1,161 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1480 680" width="1480" height="680">
+  <defs>
+    <style>
+      .title { font: 700 21px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .sub { font: 400 12.5px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #475569; }
+      .sec { font: 700 14.5px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .bt { font: 700 12.5px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .bs { font: 400 11px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #334155; }
+      .sh { font: 600 10.6px "JetBrains Mono", "Fira Code", monospace; fill: #1e293b; }
+      .badge { font: 700 10.8px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #ffffff; }
+    </style>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#db2777"/>
+    </marker>
+    <marker id="arr-v" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed"/>
+    </marker>
+  </defs>
+
+  <rect width="1480" height="680" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="28" y="38" class="title">Qwen4-35B-A3B 第 2 层（Layer 1）PLE 与 20.48B n-gram 查表记忆机制全景流程图</text>
+  <text x="28" y="60" class="sub">核心思想：不增加矩阵乘法算力，通过“多头 n-gram 哈希查大表 + 4 路残差门控注入 + dilation=3 扩张卷积”为 3B 激活模型外挂海量词组知识库</text>
+
+  <!-- ==================== ROW 1: N-GRAM HASHING & TABLE LOOKUP ==================== -->
+  <g transform="translate(28, 82)">
+    <rect width="1424" height="202" rx="12" fill="#fdf2f8" stroke="#f472b6" stroke-width="1.6"/>
+    <rect x="0" y="0" width="1424" height="34" rx="12" fill="#fce7f3"/>
+    <rect x="0" y="22" width="1424" height="12" fill="#fce7f3"/>
+    <text x="20" y="22" class="sec" fill="#9d174d">步骤 A：n-gram 窗口构造、跨 EOS 防污染与 16 头素数哈希查表（PleNgramLookup）</text>
+
+    <!-- Token History + Current -->
+    <rect x="18" y="50" width="232" height="134" rx="8" fill="#ffffff" stroke="#db2777" stroke-width="1.5"/>
+    <text x="134" y="72" text-anchor="middle" class="bt" fill="#9d174d">① 拼接前 2 词历史窗口</text>
+    <text x="30" y="94" class="bs">输入当前词 + 缓存的前 2 个词：</text>
+    <text x="30" y="113" class="sh">[tok_{t-2}, tok_{t-1}, tok_t]</text>
+    <text x="30" y="133" class="bs">例：“深度” “学习” “框架”</text>
+    <text x="30" y="151" class="sh" fill="#be185d">• 2-gram: (“学习”, “框架”)</text>
+    <text x="30" y="168" class="sh" fill="#be185d">• 3-gram: (“深度”, “学习”, “框架”)</text>
+    <line x1="250" y1="117" x2="280" y2="117" stroke="#db2777" stroke-width="1.8" marker-end="url(#arr-p)"/>
+
+    <!-- EOS Clamp + Rolling XOR -->
+    <rect x="284" y="50" width="326" height="134" rx="8" fill="#ffffff" stroke="#db2777" stroke-width="1.5"/>
+    <text x="447" y="72" text-anchor="middle" class="bt" fill="#9d174d">② 跨 EOS 截断 + 16 头奇数乘子滚动 XOR</text>
+    <text x="298" y="94" class="bs">• <tspan font-weight="700">防跨文档污染</tspan>：向左遇到 EOS(248044) 立即截断填 EOS</text>
+    <text x="298" y="114" class="bs">• <tspan font-weight="700">16 个独立哈希头</tspan>（8 个 2-gram 头 + 8 个 3-gram 头）：</text>
+    <text x="298" y="135" class="sh">mix = (tok_t · m₀) ⊕ (tok_{t-1} · m₁) [⊕ tok_{t-2} · m₂]</text>
+    <text x="298" y="154" class="sh">row_id[h] = (mix mod prime_vocab[h]) + offset[h]</text>
+    <text x="298" y="173" class="bs" fill="#64748b">每头用不同质数桶长 (~10,000,019..10,000,339) 极低冲突</text>
+    <line x1="610" y1="117" x2="640" y2="117" stroke="#db2777" stroke-width="1.8" marker-end="url(#arr-p)"/>
+
+    <!-- 20.48B Sharded Embedding Table -->
+    <rect x="644" y="50" width="386" height="134" rx="8" fill="#ffffff" stroke="#be185d" stroke-width="2"/>
+    <rect x="676" y="58" width="322" height="22" rx="11" fill="#be185d"/>
+    <text x="837" y="73" text-anchor="middle" class="badge">20.48B 超大 n-gram 嵌入表（全模型最大张量）</text>
+    <text x="660" y="100" class="sh">形状: [160,003,584 行 × 128 维] (512 对齐分 128 Shard)</text>
+    <text x="660" y="120" class="bs">• 原版 BF16 占 <tspan font-weight="700">41 GB</tspan> ｜ 官方 FP8 / NVFP4 版压缩为 <tspan font-weight="700" fill="#047857">19.07 GiB (FP8)</tspan></text>
+    <text x="660" y="140" class="bs">• <tspan font-weight="700">几乎零算力</tspan>：每个 Token 只需随机读 16 行 × 128 维 = 2048 个数！</text>
+    <text x="660" y="160" class="bs">• <tspan font-weight="700">易于卸载</tspan>：仅 Layer 1 用一次，32GB 显存卡可全放 CPU RAM 或 NVMe</text>
+    <line x1="1030" y1="117" x2="1062" y2="117" stroke="#db2777" stroke-width="1.8" marker-end="url(#arr-p)"/>
+
+    <!-- Output ple_embd -->
+    <polygon points="1066,148 1080,86 1236,86 1222,148" fill="#ffffff" stroke="#db2777" stroke-width="1.8"/>
+    <text x="1151" y="109" text-anchor="middle" class="bt" fill="#9d174d">ple_embd</text>
+    <text x="1151" y="126" text-anchor="middle" class="sh">[B, S, 16×128]</text>
+    <text x="1151" y="141" text-anchor="middle" class="sh">= [B, S, 2048]</text>
+
+    <!-- History cache note -->
+    <rect x="1250" y="64" width="156" height="106" rx="8" fill="#fff1f2" stroke="#fda4af" stroke-dasharray="4 3"/>
+    <text x="1328" y="88" text-anchor="middle" class="bt" fill="#be185d">Decode 历史槽</text>
+    <text x="1328" y="108" text-anchor="middle" class="bs">查完后原地更新</text>
+    <text x="1328" y="125" text-anchor="middle" class="sh">ple_history[2]</text>
+    <text x="1328" y="145" text-anchor="middle" class="bs">供下一步 1-tok</text>
+    <text x="1328" y="160" text-anchor="middle" class="bs">Decode 续拼 n-gram</text>
+  </g>
+
+  <!-- Connector down from Row 1 to Row 2 -->
+  <path d="M 1151 284 L 1151 304 L 112 304 L 112 324" fill="none" stroke="#db2777" stroke-width="2" marker-end="url(#arr-p)"/>
+
+  <!-- ==================== ROW 2: 4-STREAM GATING + DILATED CONV1D ==================== -->
+  <g transform="translate(28, 326)">
+    <rect width="1424" height="328" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.6"/>
+    <rect x="0" y="0" width="1424" height="34" rx="12" fill="#ede9fe"/>
+    <rect x="0" y="22" width="1424" height="12" fill="#ede9fe"/>
+    <text x="20" y="22" class="sec" fill="#5b21b6">步骤 B：4 路残差流感知门控（PleGateValue）与跨词组扩张因果卷积（DilatedCausalConv1dAdd）</text>
+
+    <!-- Branch 1: Key/Value Projection -->
+    <rect x="18" y="54" width="214" height="60" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="1.5"/>
+    <text x="125" y="74" text-anchor="middle" class="bt">key_proj + GroupedNorm</text>
+    <text x="125" y="92" text-anchor="middle" class="sh">2048 → [B, S, 4, 2048]</text>
+    <text x="125" y="106" text-anchor="middle" class="bs">为 4 条流各自生成匹配键 K</text>
+
+    <rect x="18" y="126" width="214" height="52" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="1.5"/>
+    <text x="125" y="147" text-anchor="middle" class="bt">value_proj (共享语义值 V)</text>
+    <text x="125" y="165" text-anchor="middle" class="sh">2048 → [B, S, 2048]</text>
+
+    <!-- Current 4-stream hc_hidden input -->
+    <polygon points="18,242 28,192 232,192 222,242" fill="#faf5ff" stroke="#a21caf" stroke-width="1.6"/>
+    <text x="125" y="213" text-anchor="middle" class="bt" fill="#86198f">当前 4 路残差流 H (作 Q)</text>
+    <text x="125" y="231" text-anchor="middle" class="sh">[B, S, 4, 2048] → norm_query</text>
+
+    <!-- Arrows to PleGateValue -->
+    <line x1="232" y1="84" x2="278" y2="112" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#arr-v)"/>
+    <line x1="232" y1="152" x2="278" y2="146" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#arr-v)"/>
+    <line x1="227" y1="216" x2="278" y2="174" stroke="#a21caf" stroke-width="1.8" marker-end="url(#arr-v)"/>
+
+    <!-- PleGateValue Box -->
+    <rect x="282" y="70" width="290" height="148" rx="10" fill="#ffffff" stroke="#7c3aed" stroke-width="2"/>
+    <rect x="316" y="78" width="222" height="22" rx="11" fill="#7c3aed"/>
+    <text x="427" y="93" text-anchor="middle" class="badge">PleGateValue（逐流动态过滤）</text>
+    <text x="296" y="120" class="sh">s_c = (K_c · Q_c) / √2048    (c=0..3)</text>
+    <text x="296" y="140" class="sh" fill="#6d28d9">g_c = σ( sign(s_c) · √max(|s_c|, 1e-6) )</text>
+    <text x="296" y="160" class="sh">ple_gated[c] = g_c · V    [B, S, 4, 2048]</text>
+    <text x="296" y="182" class="bs">作用：依据上下文判断查出的词组是否有用，</text>
+    <text x="296" y="198" class="bs">无用/碰撞噪声自动被门控压低！</text>
+
+    <line x1="572" y1="144" x2="612" y2="144" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#arr-v)"/>
+
+    <!-- norm_conv + Dilated Causal Conv1d -->
+    <rect x="616" y="60" width="444" height="168" rx="10" fill="#ffffff" stroke="#059669" stroke-width="2"/>
+    <rect x="670" y="68" width="336" height="22" rx="11" fill="#059669"/>
+    <text x="838" y="83" text-anchor="middle" class="badge">norm_conv + 扩张因果深度卷积 (k=4, dilation=3)</text>
+    <text x="632" y="109" class="sh">Conv1d(channels=8192, groups=8192, k=4, dilation=3) → SiLU</text>
+    <!-- Dilation sampling visual -->
+    <g transform="translate(634, 120)">
+      <rect x="0" y="0" width="38" height="24" rx="4" fill="#10b981"/><text x="19" y="16" text-anchor="middle" class="badge">t-9</text>
+      <rect x="42" y="4" width="24" height="16" rx="3" fill="#e2e8f0"/><rect x="70" y="4" width="24" height="16" rx="3" fill="#e2e8f0"/>
+      <rect x="98" y="0" width="38" height="24" rx="4" fill="#10b981"/><text x="117" y="16" text-anchor="middle" class="badge">t-6</text>
+      <rect x="140" y="4" width="24" height="16" rx="3" fill="#e2e8f0"/><rect x="168" y="4" width="24" height="16" rx="3" fill="#e2e8f0"/>
+      <rect x="196" y="0" width="38" height="24" rx="4" fill="#10b981"/><text x="215" y="16" text-anchor="middle" class="badge">t-3</text>
+      <rect x="238" y="4" width="24" height="16" rx="3" fill="#e2e8f0"/><rect x="266" y="4" width="24" height="16" rx="3" fill="#e2e8f0"/>
+      <rect x="294" y="0" width="38" height="24" rx="4" fill="#047857"/><text x="313" y="16" text-anchor="middle" class="badge">t</text>
+      <text x="342" y="16" class="bs" fill="#047857">状态长=9</text>
+    </g>
+    <text x="632" y="166" class="bs">• <tspan font-weight="700">为什么 dilation = 3？</tspan>恰好对齐 3-gram 步长，串联起连续 4 个不重叠词组（覆盖 12 词）！</text>
+    <text x="632" y="185" class="bs">• <tspan font-weight="700">全零初始化权重</tspan>：训练初期卷积支路为 0，网络平滑过渡到学会利用跨词组时序！</text>
+    <text x="632" y="204" class="bs">• 相比 DeepSeek Engram（2/3/4-gram 占 197 GB），Qwen4 用小表 + 扩张卷积补足长词组！</text>
+
+    <line x1="1060" y1="144" x2="1102" y2="144" stroke="#059669" stroke-width="2" marker-end="url(#arr)"/>
+
+    <!-- Residual Add Back to H -->
+    <rect x="1106" y="88" width="298" height="112" rx="10" fill="#ecfdf5" stroke="#16a34a" stroke-width="2"/>
+    <text x="1255" y="114" text-anchor="middle" class="bt" fill="#166534">双重残差加回 4 路残差流</text>
+    <text x="1255" y="138" text-anchor="middle" class="sh">H' = H + ple_gated + SiLU(Conv)</text>
+    <text x="1255" y="162" text-anchor="middle" class="sh">输出: [B, S, 4, 2048] ([B,S,8192])</text>
+    <text x="1255" y="184" text-anchor="middle" class="bs" fill="#15803d">→ 立即送入 Layer 1 的 Attn-HC 读出</text>
+
+    <!-- Bottom Residual Bypass Line -->
+    <path d="M 125 242 L 125 268 L 1255 268 L 1255 204" fill="none" stroke="#a21caf" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#arr)"/>
+    <text x="690" y="262" text-anchor="middle" class="bs" fill="#86198f">原 4 路残差流 H 直通相加；ple_gated 也同步短路残差相加</text>
+
+    <!-- Bottom Summary Box -->
+    <rect x="18" y="280" width="1388" height="36" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+    <text x="34" y="303" class="bs">
+      <tspan font-weight="700" fill="#0f172a">工程提示：</tspan>
+      HF config 中 <tspan class="sh">ple_layer_ids: [2]</tspan> 是 1-based 编号（即第 2 层，0-based 为 Layer 1）；Layer 0 先做 1 轮上下文语义融合，再在 Layer 1 注入 n-gram 查表，门控 Q 质量远高于在 Layer 0 直接注入！
+    </text>
+  </g>
+</svg>

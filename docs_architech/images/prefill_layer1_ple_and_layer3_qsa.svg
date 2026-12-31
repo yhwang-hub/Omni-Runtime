@@ -1,0 +1,237 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1520 790" width="1520" height="790">
+  <defs>
+    <style>
+      .title { font: 700 20px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .sub { font: 400 12px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #475569; }
+      .sec { font: 700 14px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .bt { font: 700 12px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .btw { font: 700 12px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #ffffff; }
+      .bs { font: 400 10.5px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #334155; }
+      .bsw { font: 400 10px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #fdf4ff; }
+      .sh { font: 600 10.5px "JetBrains Mono", "Fira Code", monospace; fill: #1e293b; }
+      .badge { font: 700 10.5px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #ffffff; }
+    </style>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-pk" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#db2777"/>
+    </marker>
+    <marker id="arr-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706"/>
+    </marker>
+    <marker id="arr-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#9333ea"/>
+    </marker>
+  </defs>
+
+  <rect width="1520" height="790" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="26" y="34" class="title">Prefill 追踪（下）：Step 3 Layer 1 独有 PLE n-gram 注入 → Step 4 Layer 3 首个 QSA 稀疏全注意力层维度流</text>
+  <text x="26" y="54" class="sub">实例：S = 14 个真实 Token（B = 1）｜ 完整展示 3:1 混合周期里的另外两大特色模块：20.48B FP8 PLE 查表与 8:1 GQA + 4:1 索引器 QSA</text>
+
+  <!-- ==================== TOP HALF: STEP 3 LAYER 1 PLE ==================== -->
+  <g transform="translate(26, 70)">
+    <rect width="1468" height="296" rx="12" fill="#fdf2f8" stroke="#db2777" stroke-width="1.8"/>
+    <rect x="0" y="0" width="1468" height="34" rx="12" fill="#fce7f3"/>
+    <rect x="0" y="22" width="1468" height="12" fill="#fce7f3"/>
+    <text x="18" y="22" class="sec" fill="#9d174d">Step 3 · Layer 1 独有入口 — 20.48B FP8 PLE n-gram 查表、4 路感知门控与扩张卷积（注：注入后紧接同 Layer 0 的 GDN + MoE）</text>
+
+    <!-- Inputs -->
+    <polygon points="18,108 28,54 190,54 180,108" fill="#ffffff" stroke="#db2777" stroke-width="1.5"/>
+    <text x="104" y="75" text-anchor="middle" class="bt" fill="#9d174d">input_ids [14]</text>
+    <text x="104" y="94" text-anchor="middle" class="sh">+ ple_history [2]</text>
+    <line x1="186" y1="81" x2="212" y2="81" stroke="#db2777" stroke-width="1.8" marker-end="url(#arr-pk)"/>
+
+    <!-- PleNgramLookup -->
+    <rect x="216" y="48" width="218" height="68" rx="8" fill="#ffffff" stroke="#db2777" stroke-width="1.8"/>
+    <text x="325" y="69" text-anchor="middle" class="bt" fill="#9d174d">PleNgramLookup</text>
+    <text x="325" y="86" text-anchor="middle" class="bs">16头素数哈希查 19.07GiB FP8</text>
+    <text x="325" y="103" text-anchor="middle" class="sh">table [160003584, 128]</text>
+    <line x1="434" y1="81" x2="462" y2="81" stroke="#db2777" stroke-width="1.8" marker-end="url(#arr-pk)"/>
+
+    <!-- Cache card: ple_history -->
+    <line x1="325" y1="116" x2="325" y2="196" stroke="#d97706" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-o)"/>
+    <rect x="206" y="200" width="242" height="74" rx="8" fill="#fffbeb" stroke="#d97706" stroke-width="1.6" stroke-dasharray="5 3"/>
+    <text x="327" y="220" text-anchor="middle" class="bt" fill="#92400e">💾 ple_history [2] (原地更新)</text>
+    <text x="327" y="240" text-anchor="middle" class="sh">[74455("assistant"), 198("\n")]</text>
+    <text x="327" y="259" text-anchor="middle" class="bs">仅 8 字节，供 Decode 第 1 步接力！</text>
+
+    <!-- ple_embd -->
+    <polygon points="466,108 476,54 600,54 590,108" fill="#ffffff" stroke="#db2777" stroke-width="1.6"/>
+    <text x="533" y="76" text-anchor="middle" class="bt" fill="#9d174d">ple_embd</text>
+    <text x="533" y="95" text-anchor="middle" class="sh">[14, 2048]</text>
+
+    <!-- Split to key_proj & value_proj -->
+    <path d="M 596 72 L 626 72" stroke="#db2777" stroke-width="1.6" marker-end="url(#arr-pk)"/>
+    <path d="M 596 92 L 610 92 L 610 132 L 626 132" fill="none" stroke="#db2777" stroke-width="1.6" marker-end="url(#arr-pk)"/>
+
+    <rect x="630" y="48" width="186" height="44" rx="7" fill="#ffffff" stroke="#9333ea" stroke-width="1.4"/>
+    <text x="723" y="67" text-anchor="middle" class="bt">ple.key + Norm(4×2048)</text>
+    <text x="723" y="83" text-anchor="middle" class="sh">K: [14, 4, 2048]</text>
+
+    <rect x="630" y="106" width="186" height="44" rx="7" fill="#ffffff" stroke="#9333ea" stroke-width="1.4"/>
+    <text x="723" y="125" text-anchor="middle" class="bt">ple.value (2048→2048)</text>
+    <text x="723" y="141" text-anchor="middle" class="sh">V: [14, 2048]</text>
+
+    <!-- Current hc_hidden as Q -->
+    <rect x="630" y="164" width="186" height="46" rx="7" fill="#faf5ff" stroke="#a21caf" stroke-width="1.5"/>
+    <text x="723" y="183" text-anchor="middle" class="bt" fill="#6b21a8">hc_hidden + norm_query</text>
+    <text x="723" y="200" text-anchor="middle" class="sh">Q: [14, 4, 2048]</text>
+
+    <!-- Arrows into PleGateValue -->
+    <line x1="816" y1="70" x2="854" y2="112" stroke="#9333ea" stroke-width="1.6" marker-end="url(#arr-p)"/>
+    <line x1="816" y1="128" x2="854" y2="128" stroke="#9333ea" stroke-width="1.6" marker-end="url(#arr-p)"/>
+    <line x1="816" y1="186" x2="854" y2="144" stroke="#9333ea" stroke-width="1.6" marker-end="url(#arr-p)"/>
+
+    <!-- PleGateValue -->
+    <rect x="858" y="84" width="174" height="86" rx="8" fill="#f3e8ff" stroke="#7c3aed" stroke-width="1.8"/>
+    <text x="945" y="106" text-anchor="middle" class="bt" fill="#5b21b6">PleGateValue</text>
+    <text x="945" y="124" text-anchor="middle" class="bs">g = σ(sign(s)·√|s|)</text>
+    <text x="945" y="142" text-anchor="middle" class="sh">ple_gated [14, 8192]</text>
+    <text x="945" y="160" text-anchor="middle" class="bs">→ norm_conv [14,8192]</text>
+
+    <line x1="1032" y1="127" x2="1060" y2="127" stroke="#9333ea" stroke-width="1.8" marker-end="url(#arr-p)"/>
+
+    <!-- DilatedCausalConv1dAdd -->
+    <rect x="1064" y="76" width="212" height="102" rx="8" fill="#dcfce7" stroke="#059669" stroke-width="2"/>
+    <text x="1170" y="99" text-anchor="middle" class="bt" fill="#065f46">DilatedCausalConv1dAdd</text>
+    <text x="1170" y="118" text-anchor="middle" class="sh">k=4, dilation=3, 8192ch</text>
+    <text x="1170" y="137" text-anchor="middle" class="bs">采样 {t, t-3, t-6, t-9}</text>
+    <text x="1170" y="156" text-anchor="middle" class="sh" fill="#065f46">H' = H + gated + SiLU(C)</text>
+
+    <!-- Cache card: ple_conv_state -->
+    <line x1="1170" y1="178" x2="1170" y2="202" stroke="#d97706" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-o)"/>
+    <rect x="1050" y="206" width="240" height="68" rx="8" fill="#fffbeb" stroke="#d97706" stroke-width="1.6" stroke-dasharray="5 3"/>
+    <text x="1170" y="226" text-anchor="middle" class="bt" fill="#92400e">💾 ple_conv_state (原地更新)</text>
+    <text x="1170" y="245" text-anchor="middle" class="sh">FP32 [8192, 9] (288 KiB)</text>
+    <text x="1170" y="263" text-anchor="middle" class="bs">打包在 continuous arena 池中</text>
+
+    <line x1="1276" y1="127" x2="1302" y2="127" stroke="#059669" stroke-width="1.8" marker-end="url(#arr)"/>
+
+    <!-- Updated hc_hidden -->
+    <polygon points="1306,162 1316,92 1454,92 1444,162" fill="#faf5ff" stroke="#a21caf" stroke-width="1.8"/>
+    <text x="1380" y="118" text-anchor="middle" class="bt" fill="#6b21a8">更新 hc_hidden</text>
+    <text x="1380" y="137" text-anchor="middle" class="sh">[1, 14, 8192]</text>
+    <text x="1380" y="154" text-anchor="middle" class="bs">→ GDN + MoE</text>
+  </g>
+
+  <!-- ==================== BOTTOM HALF: STEP 4 LAYER 3 QSA ==================== -->
+  <g transform="translate(26, 382)">
+    <rect width="1468" height="388" rx="12" fill="#f8fbff" stroke="#2563eb" stroke-width="1.8"/>
+    <rect x="0" y="0" width="1468" height="34" rx="12" fill="#dbeafe"/>
+    <rect x="0" y="22" width="1468" height="12" fill="#dbeafe"/>
+    <text x="18" y="22" class="sec" fill="#1e3a8a">Step 4 · Layer 3 — 首个 QSA 稀疏全注意力层（分支 A 主注意力 8:1 GQA + 分支 B 4:1 压缩索引器 → 门控输出）</text>
+
+    <!-- Input block_input -->
+    <polygon points="18,224 28,166 144,166 134,224" fill="#ffffff" stroke="#2563eb" stroke-width="1.8"/>
+    <text x="81" y="189" text-anchor="middle" class="bt" fill="#1e3a8a">block_input</text>
+    <text x="81" y="207" text-anchor="middle" class="sh">[14, 2048]</text>
+    <text x="81" y="220" text-anchor="middle" class="bs">(经 Attn-HC)</text>
+
+    <!-- Split to Branch A (top) & Branch B (bottom) -->
+    <path d="M 140 182 L 164 182 L 164 106 L 188 106" fill="none" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-b)"/>
+    <path d="M 140 208 L 164 208 L 164 282 L 188 282" fill="none" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-b)"/>
+
+    <!-- ===== BRANCH A: MAIN 8:1 GQA ATTENTION ===== -->
+    <rect x="182" y="46" width="760" height="176" rx="10" fill="#ffffff" stroke="#93c5fd" stroke-width="1.5" stroke-dasharray="5 3"/>
+    <text x="198" y="65" class="bt" fill="#1d4ed8">分支 A · 主注意力分支（16 Q 头 / 2 KV 头 = 8:1 GQA，head_dim = 256）</text>
+
+    <rect x="194" y="76" width="166" height="44" rx="7" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+    <text x="277" y="95" text-anchor="middle" class="bt">attn_q (2048→8192)</text>
+    <text x="277" y="111" text-anchor="middle" class="sh">qg [14, 8192]</text>
+
+    <rect x="194" y="128" width="166" height="42" rx="7" fill="#eff6ff" stroke="#2563eb" stroke-width="1.4"/>
+    <text x="277" y="146" text-anchor="middle" class="bt">attn_k / v (→512×2)</text>
+    <text x="277" y="162" text-anchor="middle" class="sh">K, V: [14, 2, 256]</text>
+
+    <line x1="360" y1="98" x2="386" y2="98" stroke="#2563eb" stroke-width="1.6" marker-end="url(#arr-b)"/>
+    <rect x="390" y="76" width="144" height="44" rx="7" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
+    <text x="462" y="95" text-anchor="middle" class="bt">SplitGatedQuery</text>
+    <text x="462" y="111" text-anchor="middle" class="sh">Q &amp; gate [14,16,256]</text>
+
+    <!-- Gate bypass line -->
+    <path d="M 462 76 L 462 54 L 1226 54 L 1226 164" fill="none" stroke="#2563eb" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-b)"/>
+    <text x="860" y="50" text-anchor="middle" class="bs" fill="#1d4ed8">attention_gate [14, 16, 256] 直通右侧 SigmoidGate</text>
+
+    <line x1="534" y1="98" x2="560" y2="112" stroke="#2563eb" stroke-width="1.6" marker-end="url(#arr-b)"/>
+    <line x1="360" y1="149" x2="560" y2="132" stroke="#2563eb" stroke-width="1.6" marker-end="url(#arr-b)"/>
+
+    <rect x="564" y="88" width="176" height="66" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.6"/>
+    <text x="652" y="108" text-anchor="middle" class="bt">QK-RMSNorm (256)</text>
+    <text x="652" y="125" text-anchor="middle" class="bt">+ Partial M-RoPE</text>
+    <text x="652" y="143" text-anchor="middle" class="sh">仅转前64维 [11,11,10]</text>
+
+    <line x1="740" y1="121" x2="764" y2="121" stroke="#2563eb" stroke-width="1.6" marker-end="url(#arr-b)"/>
+    <rect x="768" y="84" width="160" height="46" rx="7" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
+    <text x="848" y="104" text-anchor="middle" class="bt">StoreKvCache</text>
+    <text x="848" y="120" text-anchor="middle" class="sh">写入槽位 [0..13]</text>
+
+    <!-- Cache card: KV Cache -->
+    <line x1="848" y1="130" x2="848" y2="152" stroke="#d97706" stroke-width="1.6" stroke-dasharray="4 2" marker-end="url(#arr-o)"/>
+    <rect x="758" y="156" width="176" height="54" rx="7" fill="#fffbeb" stroke="#d97706" stroke-width="1.6" stroke-dasharray="4 2"/>
+    <text x="846" y="176" text-anchor="middle" class="bt" fill="#92400e">💾 K/V Cache (仅10层)</text>
+    <text x="846" y="196" text-anchor="middle" class="sh">[0:14, 2, 256] (BF16)</text>
+
+    <!-- ===== BRANCH B: 4:1 INDEXER ===== -->
+    <rect x="182" y="232" width="760" height="140" rx="10" fill="#ffffff" stroke="#93c5fd" stroke-width="1.5" stroke-dasharray="5 3"/>
+    <text x="198" y="251" class="bt" fill="#1d4ed8">分支 B · 4:1 无权重压缩索引器分支（4 Q 头 / 1 K 头，head_dim = 128）</text>
+
+    <rect x="194" y="266" width="154" height="50" rx="7" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+    <text x="271" y="287" text-anchor="middle" class="bt">qsa_qk (2048→640)</text>
+    <text x="271" y="304" text-anchor="middle" class="sh">4Q×128 + 1K×128</text>
+    <line x1="348" y1="291" x2="374" y2="291" stroke="#2563eb" stroke-width="1.6" marker-end="url(#arr-b)"/>
+
+    <rect x="378" y="262" width="212" height="58" rx="7" fill="#dbeafe" stroke="#2563eb" stroke-width="1.6"/>
+    <text x="484" y="282" text-anchor="middle" class="bt" fill="#1e3a8a">QsaIndexCompress</text>
+    <text x="484" y="299" text-anchor="middle" class="bs">Q: Norm+RoPE → [14,4,128]</text>
+    <text x="484" y="314" text-anchor="middle" class="bs">K: 每 4 词均值池化→Norm→RoPE</text>
+
+    <!-- Two Cache cards for compressed_k and pending_keys -->
+    <line x1="590" y1="280" x2="624" y2="280" stroke="#d97706" stroke-width="1.6" stroke-dasharray="4 2" marker-end="url(#arr-o)"/>
+    <line x1="590" y1="306" x2="624" y2="332" stroke="#d97706" stroke-width="1.6" stroke-dasharray="4 2" marker-end="url(#arr-o)"/>
+
+    <rect x="628" y="256" width="300" height="44" rx="7" fill="#fffbeb" stroke="#d97706" stroke-width="1.6" stroke-dasharray="4 2"/>
+    <text x="778" y="274" text-anchor="middle" class="bt" fill="#92400e">💾 compressed_k [0:3, 128] (FP32)</text>
+    <text x="778" y="291" text-anchor="middle" class="bs">位置 0..3 / 4..7 / 8..11 凑满 3 块写入！</text>
+
+    <rect x="628" y="308" width="300" height="52" rx="7" fill="#fffbeb" stroke="#d97706" stroke-width="1.6" stroke-dasharray="4 2"/>
+    <text x="778" y="328" text-anchor="middle" class="bt" fill="#92400e">💾 pending_keys [0:2, 128] (14 % 4 = 2)</text>
+    <text x="778" y="346" text-anchor="middle" class="bs">位置 12, 13 未满 4 词暂存，留待 Decode 补齐！</text>
+
+    <!-- ===== CONVERGE INTO QSA SPARSE ATTENTION ===== -->
+    <path d="M 928 107 L 966 107 L 966 178 L 986 178" fill="none" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-b)"/>
+    <path d="M 590 272 L 606 272 L 606 218 L 966 218 L 966 208 L 986 208" fill="none" stroke="#2563eb" stroke-width="1.6" stroke-dasharray="4 2" marker-end="url(#arr-b)"/>
+
+    <rect x="990" y="130" width="186" height="128" rx="10" fill="#dbeafe" stroke="#1d4ed8" stroke-width="2"/>
+    <text x="1083" y="154" text-anchor="middle" class="bt" fill="#1e3a8a">QsaSparseAttention</text>
+    <text x="1083" y="175" text-anchor="middle" class="bs">• 当前 T=14 ≤ 2048：</text>
+    <text x="1083" y="191" text-anchor="middle" class="bs">  零开销跳过 Stage-1</text>
+    <text x="1083" y="207" text-anchor="middle" class="bs">• 长文 T &gt; 2048：</text>
+    <text x="1083" y="223" text-anchor="middle" class="bs">  选 ≤512 块 (≤2048词)</text>
+    <text x="1083" y="245" text-anchor="middle" class="sh">attn: [14, 4096]</text>
+
+    <line x1="1176" y1="194" x2="1194" y2="194" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr-b)"/>
+
+    <!-- SigmoidGate + o_proj -->
+    <rect x="1198" y="166" width="114" height="56" rx="8" fill="#ffffff" stroke="#2563eb" stroke-width="1.6"/>
+    <text x="1255" y="188" text-anchor="middle" class="bt">SigmoidGate</text>
+    <text x="1255" y="207" text-anchor="middle" class="sh">⊙ σ(gate)</text>
+
+    <line x1="1312" y1="194" x2="1330" y2="194" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr-b)"/>
+
+    <rect x="1334" y="162" width="120" height="64" rx="8" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1.8"/>
+    <text x="1394" y="183" text-anchor="middle" class="bt" fill="#1e3a8a">o_proj (Q8_0)</text>
+    <text x="1394" y="200" text-anchor="middle" class="sh">4096 → 2048</text>
+    <text x="1394" y="217" text-anchor="middle" class="sh">[1, 14, 2048]</text>
+
+    <!-- Bottom right arrow to HC Combine + MoE -->
+    <line x1="1394" y1="226" x2="1394" y2="274" stroke="#9333ea" stroke-width="1.8" marker-end="url(#arr-p)"/>
+    <rect x="1000" y="278" width="454" height="90" rx="10" fill="#faf5ff" stroke="#9333ea" stroke-width="1.6"/>
+    <text x="1227" y="302" text-anchor="middle" class="bt" fill="#5b21b6">Attn-HC 回写 (1→4) → MLP-HC + MoE → MLP-HC 回写</text>
+    <text x="1227" y="324" text-anchor="middle" class="sh">输出 hc_hidden [1, 14, 4, 2048]  (首个 3:1 周期 L0～L3 完成!)</text>
+    <text x="1227" y="348" text-anchor="middle" class="bs">随后 Layer 4..39 严格重复 9 轮 [3×GDN → 1×QSA] 直到出口！</text>
+  </g>
+</svg>
