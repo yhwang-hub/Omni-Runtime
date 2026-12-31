@@ -1,188 +1,167 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1380 760" width="1380" height="760">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1480 820" width="1480" height="820">
   <defs>
     <style>
-      .title { font: 700 22px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
-      .subtitle { font: 400 13px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #475569; }
+      .title { font: 700 21px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .sub { font: 400 12.5px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #475569; }
       .sec { font: 700 15px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
-      .btitle { font: 700 13px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
-      .btext { font: 400 11.5px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #334155; }
-      .mono { font: 600 11px "JetBrains Mono", "Fira Code", monospace; fill: #1e293b; }
+      .bt { font: 700 12.5px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .bs { font: 400 11px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #334155; }
+      .sh { font: 600 10.8px "JetBrains Mono", "Fira Code", monospace; fill: #1e293b; }
       .badge { font: 700 11px "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #ffffff; }
     </style>
-    <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
     </marker>
-    <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706"/>
-    </marker>
-    <marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <marker id="arr-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
     </marker>
-    <marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed"/>
+    <marker id="arr-o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706"/>
     </marker>
-    <filter id="sh" x="-4%" y="-4%" width="108%" height="108%">
-      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.07"/>
-    </filter>
   </defs>
 
-  <rect width="1380" height="760" rx="16" fill="#f8fafc"/>
-  <text x="690" y="38" text-anchor="middle" class="title">结合实例看懂 Qwen4-35B-A3B MoE 工作全流程（路由分发 · 专家特化 · 共享兜底 · 批处理分组）</text>
-  <text x="690" y="60" text-anchor="middle" class="subtitle">示例输入：“请用 CUDA 编写 矩阵乘法 的 高效 核函数” — 展示同一步中不同语义 Token 如何动态路由至不同专科专家</text>
+  <rect width="1480" height="820" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="28" y="38" class="title">Qwen4-35B-A3B 完整推理全流程：从用户输入 Prompt（Prefill）到自回归逐个输出 Token（Decode）</text>
+  <text x="28" y="60" class="sub">实例追踪：用户输入 “请用 CUDA 写矩阵乘法”（经 ChatML 模板与真实 tiktoken 编码后 S = 14 个 Token）→ Prefill 生成第 1 个词 y₁，再进入 Decode 循环逐词输出直到 &lt;|im_end|&gt;</text>
 
-  <!-- TOP HALF: TOKEN-BY-TOKEN ROUTING WALKTHROUGH -->
-  <g transform="translate(24, 80)">
-    <rect width="1332" height="412" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5" filter="url(#sh)"/>
-    <rect width="1332" height="38" rx="14" fill="#eff6ff"/>
-    <rect y="26" width="1332" height="12" fill="#eff6ff"/>
-    <text x="24" y="25" class="sec" fill="#1d4ed8">上半部：单层 MoE 完整前向实例（Step 1 路由器打分 → Step 2 Top-8 筛选重归一化 → Step 3 稀疏专家 + 共享专家融合）</text>
+  <!-- ==================== STAGE 1: PREFILL ==================== -->
+  <g transform="translate(28, 80)">
+    <rect width="1424" height="248" rx="12" fill="#f8fbff" stroke="#3b82f6" stroke-width="1.8"/>
+    <rect x="0" y="0" width="1424" height="36" rx="12" fill="#dbeafe"/>
+    <rect x="0" y="24" width="1424" height="12" fill="#dbeafe"/>
+    <text x="20" y="24" class="sec" fill="#1e3a8a">阶段一：Prefill（预填充阶段 · 一次性并行吃进全部 Prompt，S = 14, T = 14）—— 建好全部历史缓存并吐出第 1 个词</text>
 
-    <!-- Column A: 3 Sample Tokens -->
-    <text x="115" y="64" text-anchor="middle" class="btitle">① 输入 Token 隐状态 x [T, 2048]</text>
-    <rect x="24" y="78" width="182" height="78" rx="8" fill="#dbeafe" stroke="#2563eb" stroke-width="1.8"/>
-    <rect x="36" y="86" width="76" height="20" rx="10" fill="#2563eb"/>
-    <text x="74" y="100" text-anchor="middle" class="badge">Token A</text>
-    <text x="122" y="101" class="btitle" fill="#1d4ed8">"CUDA"</text>
-    <text x="36" y="122" class="btext">GPU/底层系统语义</text>
-    <text x="36" y="140" class="mono">x_A ∈ R^2048</text>
+    <!-- Step 1 -->
+    <rect x="18" y="54" width="176" height="88" rx="8" fill="#ffffff" stroke="#3b82f6" stroke-width="1.5"/>
+    <rect x="30" y="62" width="60" height="18" rx="9" fill="#2563eb"/><text x="60" y="75" text-anchor="middle" class="badge">Step 1</text>
+    <text x="30" y="97" class="bt">分词 + Embedding</text>
+    <text x="30" y="114" class="bs">ChatML → 14 个 ID</text>
+    <text x="30" y="131" class="sh">[1, 14, 2048]</text>
+    <line x1="194" y1="98" x2="220" y2="98" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr-b)"/>
 
-    <rect x="24" y="172" width="182" height="78" rx="8" fill="#fef3c7" stroke="#d97706" stroke-width="1.8"/>
-    <rect x="36" y="180" width="76" height="20" rx="10" fill="#d97706"/>
-    <text x="74" y="194" text-anchor="middle" class="badge">Token B</text>
-    <text x="122" y="195" class="btitle" fill="#b45309">"矩阵"</text>
-    <text x="36" y="216" class="btext">线性代数/数学语义</text>
-    <text x="36" y="234" class="mono">x_B ∈ R^2048</text>
+    <!-- Step 2 -->
+    <rect x="224" y="54" width="166" height="88" rx="8" fill="#ffffff" stroke="#9333ea" stroke-width="1.5"/>
+    <rect x="236" y="62" width="60" height="18" rx="9" fill="#9333ea"/><text x="266" y="75" text-anchor="middle" class="badge">Step 2</text>
+    <text x="236" y="97" class="bt">复制 4 条残差流</text>
+    <text x="236" y="114" class="bs">repeat(1, 1, 4)</text>
+    <text x="236" y="131" class="sh">[1, 14, 4, 2048]</text>
+    <line x1="390" y1="98" x2="416" y2="98" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr-b)"/>
 
-    <rect x="24" y="266" width="182" height="78" rx="8" fill="#f3e8ff" stroke="#7c3aed" stroke-width="1.8"/>
-    <rect x="36" y="274" width="76" height="20" rx="10" fill="#7c3aed"/>
-    <text x="74" y="288" text-anchor="middle" class="badge">Token C</text>
-    <text x="122" y="289" class="btitle" fill="#6d28d9">"的"</text>
-    <text x="36" y="310" class="btext">中文高频功能虚词</text>
-    <text x="36" y="328" class="mono">x_C ∈ R^2048</text>
+    <!-- Step 3-8: 40 Layers -->
+    <rect x="420" y="48" width="546" height="100" rx="10" fill="#ffffff" stroke="#2563eb" stroke-width="2" stroke-dasharray="5 3"/>
+    <rect x="434" y="56" width="106" height="18" rx="9" fill="#1d4ed8"/><text x="487" y="69" text-anchor="middle" class="badge">Step 3～8 (×40层)</text>
+    <text x="550" y="69" class="bt" fill="#1e3a8a">并行计算 14 个词，同时填满四类运行状态缓存</text>
+    <text x="434" y="91" class="bs">• <tspan font-weight="700" fill="#be185d">Layer 1 入口 PLE</tspan>：对 14 个词查 2/3-gram 大表 + dilation=3 卷积，存下末尾 2 个词 ID &amp; 9步卷积状态</text>
+    <text x="434" y="109" class="bs">• <tspan font-weight="700" fill="#047857">30 层 GDN (Chunk=64 并行)</tspan>：把 14 个词压缩写入固定递归状态 S [1,32,128,128] 与 Conv 状态</text>
+    <text x="434" y="127" class="bs">• <tspan font-weight="700" fill="#1d4ed8">10 层 QSA + 40 层 MoE</tspan>：写 KV Cache [14,2,256] 与 3 个压缩块 + 2 个待凑槽；MoE 按专家分组计算</text>
+    <text x="434" y="142" class="sh" fill="#6d28d9">每子层前后均经 GatedResidual (4流→1流 读出；1流→4流 独立回写)</text>
 
-    <!-- Arrows A -> B -->
-    <line x1="206" y1="117" x2="250" y2="117" stroke="#2563eb" stroke-width="2" marker-end="url(#a1)"/>
-    <line x1="206" y1="211" x2="250" y2="211" stroke="#d97706" stroke-width="2" marker-end="url(#a2)"/>
-    <line x1="206" y1="305" x2="250" y2="305" stroke="#7c3aed" stroke-width="2" marker-end="url(#a4)"/>
+    <line x1="966" y1="98" x2="992" y2="98" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr-b)"/>
 
-    <!-- Column B: Router + Top-8 Selection -->
-    <text x="412" y="64" text-anchor="middle" class="btitle">② Router 打分 + Softmax + Top-8 重归一化</text>
-    <rect x="254" y="78" width="316" height="266" rx="10" fill="#f8fafc" stroke="#64748b" stroke-width="1.5"/>
-    <text x="412" y="99" text-anchor="middle" class="mono">logits = x · W_routerᵀ  [T, 256]  →  p = Softmax(logits)</text>
-    <line x1="268" y1="108" x2="556" y2="108" stroke="#e2e8f0"/>
+    <!-- Step 9: Final Mixer + LM Head + First Token -->
+    <rect x="996" y="54" width="214" height="88" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="1.5"/>
+    <rect x="1008" y="62" width="60" height="18" rx="9" fill="#7c3aed"/><text x="1038" y="75" text-anchor="middle" class="badge">Step 9</text>
+    <text x="1008" y="97" class="bt">出口 Mixer + LM Head</text>
+    <text x="1008" y="114" class="bs">切片最后 1 位 [1, 1, 8192]</text>
+    <text x="1008" y="131" class="sh">→ logits [1, 1, 248320]</text>
+    <line x1="1210" y1="98" x2="1236" y2="98" stroke="#059669" stroke-width="2" marker-end="url(#arr-g)"/>
 
-    <!-- Token A routing result -->
-    <text x="268" y="128" class="btitle" fill="#1d4ed8">Token A ("CUDA") Top-8 选中：</text>
-    <text x="268" y="146" class="mono">E17(0.24), E42(0.19), E88(0.14), E103(0.11)...</text>
-    <text x="268" y="162" class="btext">原始 8 项概率和 = 0.61 → 重归一化后 Σw_i = 1.00</text>
-    <line x1="268" y1="174" x2="556" y2="174" stroke="#e2e8f0"/>
+    <!-- Output Token 1 -->
+    <rect x="1240" y="54" width="166" height="88" rx="10" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/>
+    <rect x="1264" y="62" width="118" height="20" rx="10" fill="#16a34a"/><text x="1323" y="76" text-anchor="middle" class="badge">产出第 1 个 Token</text>
+    <text x="1323" y="104" text-anchor="middle" class="bt" fill="#14532d">y₁ = "&lt;think&gt;"</text>
+    <text x="1323" y="122" text-anchor="middle" class="bs">ID = 248068 (首词)</text>
+    <text x="1323" y="136" text-anchor="middle" class="sh">此时缓存总长 T = 14</text>
 
-    <!-- Token B routing result -->
-    <text x="268" y="194" class="btitle" fill="#b45309">Token B ("矩阵") Top-8 选中：</text>
-    <text x="268" y="212" class="mono">E42(0.27), E91(0.21), E204(0.16), E12(0.09)...</text>
-    <text x="268" y="228" class="btext">注意：E42 同时被 A 和 B 命中（共享硬件计算专家！）</text>
-    <line x1="268" y1="240" x2="556" y2="240" stroke="#e2e8f0"/>
-
-    <!-- Token C routing result -->
-    <text x="268" y="260" class="btitle" fill="#6d28d9">Token C ("的") Top-8 选中：</text>
-    <text x="268" y="278" class="mono">E05(0.18), E66(0.16), E149(0.14), E231(0.12)...</text>
-    <text x="268" y="294" class="btext">同时 Shared Gate σ(W_s·x_C) = 0.89（高权重依赖共享专家）</text>
-    <text x="268" y="330" class="mono" fill="#047857">注：其余 248 个专家权重 = 0，完全跳过不加载也不计算！</text>
-
-    <!-- Arrows B -> C -->
-    <line x1="570" y1="138" x2="624" y2="112" stroke="#2563eb" stroke-width="2" marker-end="url(#a1)"/>
-    <line x1="570" y1="205" x2="624" y2="184" stroke="#d97706" stroke-width="2" marker-end="url(#a2)"/>
-    <line x1="570" y1="145" x2="624" y2="175" stroke="#2563eb" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#a1)"/>
-    <line x1="570" y1="275" x2="624" y2="255" stroke="#7c3aed" stroke-width="2" marker-end="url(#a4)"/>
-    <line x1="570" y1="312" x2="624" y2="335" stroke="#059669" stroke-width="2.2" marker-end="url(#a3)"/>
-
-    <!-- Column C: Specialized Experts + Shared Expert -->
-    <text x="802" y="64" text-anchor="middle" class="btitle">③ 256 个专科路由专家 + 1 个共享专家</text>
-
-    <rect x="628" y="78" width="348" height="60" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
-    <text x="642" y="99" class="btitle" fill="#1d4ed8">Expert #17（偏系统编程 / GPU 编程专长）</text>
-    <text x="642" y="117" class="mono">NVFP4/FP8 SwiGLU: Down(SiLU(Gate(x_A)) ⊙ Up(x_A))</text>
-    <text x="642" y="132" class="btext">仅处理被路由来的 Token A，单专家仅 3.15M 参数</text>
-
-    <rect x="628" y="148" width="348" height="64" rx="8" fill="#fffbeb" stroke="#d97706" stroke-width="2"/>
-    <text x="642" y="169" class="btitle" fill="#b45309">Expert #42（偏数值计算 / 算法专长）★ 热门复用</text>
-    <text x="642" y="187" class="mono">一次读取 W_42 权重，同时处理 Token A 与 Token B！</text>
-    <text x="642" y="203" class="btext">批处理中多个 Token 命中同一专家 → 权重带宽直接摊薄</text>
-
-    <rect x="628" y="222" width="348" height="58" rx="8" fill="#faf5ff" stroke="#7c3aed" stroke-width="1.6"/>
-    <text x="642" y="243" class="btitle" fill="#6d28d9">Expert #05, #66, ...（中文语法 / 语境搭配专长）</text>
-    <text x="642" y="261" class="mono">处理 Token C；其余 240+ 个未命中专家休眠（0 访存）</text>
-
-    <rect x="628" y="290" width="348" height="66" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="2"/>
-    <rect x="854" y="298" width="110" height="20" rx="10" fill="#059669"/>
-    <text x="909" y="312" text-anchor="middle" class="badge">BF16 恒激活</text>
-    <text x="642" y="312" class="btitle" fill="#065f46">Shared Expert（全科通用共享专家）</text>
-    <text x="642" y="330" class="mono">同时处理 A、B、C 全部 Token，乘各自 σ(W_s·x)</text>
-    <text x="642" y="346" class="btext">对“的”给出高门控(0.89)，对“CUDA”给出低门控(0.31)</text>
-
-    <!-- Arrows C -> D -->
-    <line x1="976" y1="108" x2="1028" y2="175" stroke="#2563eb" stroke-width="2" marker-end="url(#a1)"/>
-    <line x1="976" y1="180" x2="1028" y2="195" stroke="#d97706" stroke-width="2" marker-end="url(#a2)"/>
-    <line x1="976" y1="251" x2="1028" y2="225" stroke="#7c3aed" stroke-width="2" marker-end="url(#a4)"/>
-    <line x1="976" y1="323" x2="1028" y2="255" stroke="#059669" stroke-width="2.2" marker-end="url(#a3)"/>
-
-    <!-- Column D: Weighted Aggregation -->
-    <text x="1168" y="64" text-anchor="middle" class="btitle">④ 加权汇总输出 projected</text>
-    <rect x="1032" y="102" width="276" height="226" rx="10" fill="#f0fdf4" stroke="#16a34a" stroke-width="2"/>
-    <text x="1170" y="128" text-anchor="middle" class="btitle" fill="#166534">逐 Token 精确加权融合</text>
-    <rect x="1046" y="142" width="248" height="46" rx="6" fill="#ffffff" stroke="#86efac"/>
-    <text x="1170" y="160" text-anchor="middle" class="mono">y_t = Σ_{k=1..8} w_{t,k}·E_{id(t,k)}(x_t)</text>
-    <text x="1170" y="178" text-anchor="middle" class="mono">      + σ(g_t) · Shared(x_t)</text>
-    <text x="1048" y="210" class="btext">• 输出形状与输入完全一致：[T, 2048]</text>
-    <text x="1048" y="230" class="btext">• 随后由 MLP HyperConnection Combine</text>
-    <text x="1056" y="246" class="btext">按 4 路动态权重注入 hc_hidden [T, 8192]</text>
-    <text x="1048" y="270" class="btext">• 训练期加辅助损失 router_aux_loss_coef</text>
-    <text x="1056" y="286" class="btext">= 0.001 防止“专家坍塌”（热点拥堵）</text>
-    <text x="1048" y="310" class="mono" fill="#166534">单层单 Token 激活：8 路由 + 1 共享 = 9 专家</text>
-
-    <!-- Bottom Caption inside Top Card -->
-    <rect x="24" y="366" width="1284" height="32" rx="6" fill="#f1f5f9"/>
-    <text x="666" y="387" text-anchor="middle" class="btext">关键直觉：虽然硬盘/显存里存了 256 个专家（40 层共 32.2B 参数），但每个 Token 每次只“唤醒”其中 8 个（仅 1.01B），知识容量 35B，算力只需 3B！</text>
+    <!-- Persistent State Pool Bar (Shared between Prefill and Decode) -->
+    <rect x="18" y="166" width="1388" height="68" rx="9" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.6"/>
+    <text x="34" y="187" class="bt" fill="#92400e">💾 Prefill 完成后驻留在 GPU 显存里的 4 类状态（后续 Decode 全程复用，绝不重算历史 Prompt！）：</text>
+    <text x="34" y="207" class="sh" fill="#047857">① 30L GDN 递归状态 [1,32,128,128] (恒定 60 MiB) + Conv 状态</text>
+    <text x="536" y="207" class="sh" fill="#1d4ed8">② 10L QSA KV Cache [1, T, 2, 256] + 4:1 压缩索引 K</text>
+    <text x="34" y="224" class="sh" fill="#be185d">③ Layer 1 PLE 最近 2 个 Token ID 历史 + 9 步扩张卷积状态</text>
+    <text x="536" y="224" class="sh" fill="#6d28d9">④ 当前位置指针 positions[3] &amp; cache_position = T (AdvanceSequence)</text>
   </g>
 
-  <!-- BOTTOM HALF: THREE EXECUTION SCENARIOS IN OMNI-RUNTIME -->
-  <g transform="translate(24, 512)">
-    <rect width="1332" height="224" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5" filter="url(#sh)"/>
-    <rect width="1332" height="36" rx="14" fill="#fef3c7"/>
-    <rect y="24" width="1332" height="12" fill="#fef3c7"/>
-    <text x="24" y="24" class="sec" fill="#92400e">下半部：工程部署中的三种典型运行工况（Omni-Runtime 针对每种工况定制不同 CUDA 策略）</text>
+  <!-- Feed-back Arrow from Prefill y1 down to Decode -->
+  <path d="M 1323 328 L 1323 356 L 118 356 L 118 378" fill="none" stroke="#059669" stroke-width="2.4" marker-end="url(#arr-g)"/>
+  <rect x="520" y="344" width="440" height="24" rx="12" fill="#059669"/>
+  <text x="740" y="360" text-anchor="middle" class="badge">把刚刚生成的 y₁ 作为唯一新输入，开启自回归 Decode 循环（每次 S = 1）</text>
 
-    <!-- Scenario 1: Decode M=1 -->
-    <rect x="20" y="50" width="416" height="156" rx="10" fill="#f8fafc" stroke="#3b82f6" stroke-width="1.5"/>
-    <rect x="34" y="60" width="176" height="22" rx="11" fill="#2563eb"/>
-    <text x="122" y="75" text-anchor="middle" class="badge">工况 A：单步 Decode (M = 1)</text>
-    <text x="34" y="102" class="btitle">极端带宽受限（Memory-Bound）</text>
-    <text x="34" y="122" class="btext">• 1 个 Token 命中 8 个互异专家，零权重复用</text>
-    <text x="34" y="140" class="btext">• 单层 NVFP4 读取 8×1.77 MiB = 14.2 MiB（40层仅 0.57 GB）</text>
-    <text x="34" y="158" class="btext">• CUDA 优化：128-bit SM120 流式加载 + Warp 双缓冲预取</text>
-    <text x="34" y="176" class="btext">  Phase2 寄存器直接累加 8 专家，零 atomicAdd 争用</text>
-    <text x="34" y="196" class="mono" fill="#1d4ed8">Kernel: MoeNvfp4GateUpSwiGLU + MoeNvfp4DownAccum</text>
+  <!-- ==================== STAGE 2: AUTOREGRESSIVE DECODE LOOP ==================== -->
+  <g transform="translate(28, 382)">
+    <rect width="1424" height="230" rx="12" fill="#f0fdf4" stroke="#10b981" stroke-width="1.8"/>
+    <rect x="0" y="0" width="1424" height="36" rx="12" fill="#d1fae5"/>
+    <rect x="0" y="24" width="1424" height="12" fill="#d1fae5"/>
+    <text x="20" y="24" class="sec" fill="#065f46">阶段二：Decode（自回归逐词生成阶段 · 每步只输入 1 个新词 S = 1，缓存总长 T = 15, 16, 17, ... 逐步递增）</text>
 
-    <!-- Scenario 2: Speculative Verify M=2..8 -->
-    <rect x="458" y="50" width="416" height="156" rx="10" fill="#f8fafc" stroke="#d97706" stroke-width="1.5"/>
-    <rect x="472" y="60" width="214" height="22" rx="11" fill="#d97706"/>
-    <text x="579" y="75" text-anchor="middle" class="badge">工况 B：DFlash2 投机验证 (M = 2..8)</text>
-    <text x="472" y="102" class="btitle">64 线程 Warp-Ballot 快速去重分组</text>
-    <text x="472" y="122" class="btext">• 例：M=8 产生 64 个 (token, top_k) 对，常命中 42~56 个唯一专家</text>
-    <text x="472" y="140" class="btext">• 同一专家若被 2~3 个草稿 Token 命中，权重只读 1 遍！</text>
-    <text x="472" y="158" class="btext">• CUDA 优化：MoeBuildGroupMeta 2µs 构建 L2 常驻分组表</text>
-    <text x="472" y="176" class="btext">  注意：64 全互异边界必须显式写 group_offsets[64] 哨兵</text>
-    <text x="472" y="196" class="mono" fill="#b45309">Kernel: MoeBuildGroupMeta + MoeNvfp4GroupedGateUp</text>
+    <!-- Single Token Input -->
+    <polygon points="18,128 28,74 176,74 166,128" fill="#ffffff" stroke="#059669" stroke-width="1.8"/>
+    <text x="97" y="96" text-anchor="middle" class="bt" fill="#065f46">上一步新词 y_k</text>
+    <text x="97" y="114" text-anchor="middle" class="sh">input_ids: [1, 1]</text>
+    <line x1="172" y1="101" x2="198" y2="101" stroke="#059669" stroke-width="1.8" marker-end="url(#arr-g)"/>
 
-    <!-- Scenario 3: Prefill M=512 -->
-    <rect x="896" y="50" width="416" height="156" rx="10" fill="#f8fafc" stroke="#059669" stroke-width="1.5"/>
-    <rect x="910" y="60" width="204" height="22" rx="11" fill="#059669"/>
-    <text x="1012" y="75" text-anchor="middle" class="badge">工况 C：长文 Prefill (M = 512 块)</text>
-    <text x="910" y="102" class="btitle">按专家分组重排 → 权重复用高达 16×</text>
-    <text x="910" y="122" class="btext">• 512 Token × Top-8 = 4,096 次专家调用，均摊到 256 专家</text>
-    <text x="910" y="140" class="btext">  → 每个专家平均连续服务 16 个 Token！</text>
-    <text x="910" y="158" class="btext">• CUDA 优化：每专家权重读 1 次解包到寄存器，连续点积 16 行</text>
-    <text x="910" y="176" class="btext">  Grid=(row_group, expert) 排布消除跨专家 atomicAdd 争用</text>
-    <text x="910" y="196" class="mono" fill="#047857">Kernel: MoeNvfp4PrefillGateUp + MoeNvfp4PrefillDown</text>
+    <!-- Embed + Repeat -->
+    <rect x="202" y="70" width="154" height="62" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="1.5"/>
+    <text x="279" y="92" text-anchor="middle" class="bt">Embed + ×4流</text>
+    <text x="279" y="110" text-anchor="middle" class="sh">[1, 1, 2048]</text>
+    <text x="279" y="124" text-anchor="middle" class="sh">→ [1, 1, 4, 2048]</text>
+    <line x1="356" y1="101" x2="382" y2="101" stroke="#059669" stroke-width="1.8" marker-end="url(#arr-g)"/>
+
+    <!-- 40 Layers Fast Single-Token Path -->
+    <rect x="386" y="50" width="584" height="106" rx="10" fill="#ffffff" stroke="#059669" stroke-width="2"/>
+    <text x="402" y="70" class="bt" fill="#065f46">常驻 CUDA Graph 极速走过 40 层（仅激活 ~3.3B 参数，单步读取 ~4.66 GB）</text>
+    <text x="402" y="90" class="bs">1. <tspan font-weight="700" fill="#be185d">Layer 1 PLE</tspan>：取出缓存前 2 个词 + 新词 y_k 拼 2/3-gram 查大表，更新 2 词历史与卷积状态</text>
+    <text x="402" y="108" class="bs">2. <tspan font-weight="700" fill="#047857">30 层 GDN</tspan>：寄存器常驻单步更新 S_t = αS_{t-1}(I-βkkᵀ)+βvkᵀ（O(1) 恒定，零历史扫描）</text>
+    <text x="402" y="126" class="bs">3. <tspan font-weight="700" fill="#1d4ed8">10 层 QSA</tspan>：追加新 1 个 KV 至位置 T；若 T&gt;2048，索引器选 Top-512 块做 8:1 GQA 稀疏注意</text>
+    <text x="402" y="144" class="bs">4. <tspan font-weight="700" fill="#d97706">40 层 MoE</tspan>：Router 为这 1 个词只唤醒 8 个专家 + 1 个门控共享专家，其余 248 个完全休眠</text>
+    <line x1="970" y1="101" x2="996" y2="101" stroke="#059669" stroke-width="1.8" marker-end="url(#arr-g)"/>
+
+    <!-- Head + Sample -->
+    <rect x="1000" y="68" width="180" height="66" rx="8" fill="#ffffff" stroke="#7c3aed" stroke-width="1.5"/>
+    <text x="1090" y="90" text-anchor="middle" class="bt">出口 Mixer + LM Head</text>
+    <text x="1090" y="108" text-anchor="middle" class="bs">+ 全 GPU Sample</text>
+    <text x="1090" y="124" text-anchor="middle" class="sh">→ 下一个词 y_{k+1}</text>
+    <line x1="1180" y1="101" x2="1206" y2="101" stroke="#059669" stroke-width="1.8" marker-end="url(#arr-g)"/>
+
+    <!-- Stop Condition Check -->
+    <rect x="1210" y="64" width="196" height="74" rx="10" fill="#fefce8" stroke="#ca8a04" stroke-width="1.8"/>
+    <text x="1308" y="86" text-anchor="middle" class="bt" fill="#854d0e">流式吐出 y_{k+1}</text>
+    <text x="1308" y="105" text-anchor="middle" class="bs">检查是否遇到 &lt;|im_end|&gt;</text>
+    <text x="1308" y="122" text-anchor="middle" class="bs">或 &lt;|endoftext|&gt; / 达上限</text>
+
+    <!-- Loop back arrow -->
+    <path d="M 1308 138 L 1308 190 L 97 190 L 97 132" fill="none" stroke="#059669" stroke-width="2" stroke-dasharray="6 3" marker-end="url(#arr-g)"/>
+    <rect x="330" y="176" width="760" height="26" rx="13" fill="#ffffff" stroke="#10b981" stroke-width="1.4"/>
+    <text x="710" y="193" text-anchor="middle" class="sh" fill="#065f46">未结束 → 逐词循环："&lt;think&gt;" → "需求" → "分析" → ... → "&lt;/think&gt;" → "```cuda" → ... → "&lt;|im_end|&gt;" (结束)</text>
+  </g>
+
+  <!-- ==================== STAGE 3: THREE HARDWARE WORKLOADS ==================== -->
+  <g transform="translate(28, 632)">
+    <rect width="1424" height="166" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4"/>
+    <text x="20" y="26" class="sec">进阶对照：同一套架构在工程部署中对应的三种典型批处理工况（Omni-Runtime 专属 CUDA 调度）</text>
+
+    <rect x="20" y="40" width="446" height="112" rx="8" fill="#ffffff" stroke="#3b82f6" stroke-width="1.4"/>
+    <text x="34" y="61" class="bt" fill="#1d4ed8">① 单步 Decode（S = 1，内存带宽墙）</text>
+    <text x="34" y="81" class="bs">• 每层 MoE 固定命中 8 个专家，无权重复用（40 层 NVFP4 读 0.57 GB）</text>
+    <text x="34" y="99" class="bs">• 全网常驻 CUDA Graph + SM120 128-bit 流式 GEMV + 寄存器常驻 GDN</text>
+    <text x="34" y="117" class="bs">• GB10 实测无投机达 54.3 tok/s（逼近 273 GB/s 硬件带宽极限）</text>
+    <text x="34" y="137" class="sh">decode_plan (M=1)</text>
+
+    <rect x="488" y="40" width="448" height="112" rx="8" fill="#ffffff" stroke="#d97706" stroke-width="1.4"/>
+    <text x="502" y="61" class="bt" fill="#b45309">② DFlash2 投机验证（S = 2～8，突破带宽墙）</text>
+    <text x="502" y="81" class="bs">• 轻量 5 层草稿器一次猜 7 个词，主模型 M=8 一次前向并行验证！</text>
+    <text x="502" y="99" class="bs">• MoE 用 64 线程 Warp-Ballot 去重分组，被拒词靠 Arena 零权重状态回滚</text>
+    <text x="502" y="117" class="bs">• GB10 实测纯文本飙升至 153.58 tok/s（平均每步接受 5.83 个词）</text>
+    <text x="502" y="137" class="sh">verify_plans[2..8] + replay_plans[1..7]</text>
+
+    <rect x="958" y="40" width="446" height="112" rx="8" fill="#ffffff" stroke="#059669" stroke-width="1.4"/>
+    <text x="972" y="61" class="bt" fill="#047857">③ 长文分块 Prefill（S = 512 块，计算密集型）</text>
+    <text x="972" y="81" class="bs">• 512 词 × Top-8 = 4,096 次专家调用，均摊到 256 专家 → 复用率高达 16×</text>
+    <text x="972" y="99" class="bs">• 每专家权重读 1 遍连算 16 个词；GDN 走 64-tok Chunkwise WY/UT 并行</text>
+    <text x="972" y="117" class="bs">• 常驻 512-tok Prefill Graph，2766-tok 图文预填充达 826.8 tok/s</text>
+    <text x="972" y="137" class="sh">prefill_plan_512 (M=512)</text>
   </g>
 </svg>
